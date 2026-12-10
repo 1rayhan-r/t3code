@@ -238,9 +238,9 @@ export function FileSelectionToolbar({
   };
 
   const handleComment = () => {
-    const range = selection.range;
+    const range = resolveSelection()?.range;
     dismiss();
-    onComment?.(range);
+    if (range) onComment?.(range);
   };
 
   return createPortal(
