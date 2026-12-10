@@ -130,10 +130,7 @@ import {
   remapFileCommentAnnotations,
   promptFileCommentEntries,
 } from "./fileCommentAnnotations";
-import {
-  clearFileEditorNativeSelection,
-  installFileEditorDismissal,
-} from "./fileEditorDismissal";
+import { clearFileEditorNativeSelection, installFileEditorDismissal } from "./fileEditorDismissal";
 import {
   FILE_LINK_REVEAL_ATTRIBUTE,
   FILE_LINK_REVEAL_UNSAFE_CSS,

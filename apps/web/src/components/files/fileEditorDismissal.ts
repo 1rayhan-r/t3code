@@ -16,7 +16,7 @@ export function clearFileEditorNativeSelection(root: HTMLElement | null): void {
   try {
     node = shadowRoot
       ? selection.getComposedRanges({ shadowRoots: [shadowRoot] })[0]?.startContainer
-      : selection.anchorNode ?? undefined;
+      : (selection.anchorNode ?? undefined);
   } catch {
     node = selection.anchorNode ?? undefined;
   }
