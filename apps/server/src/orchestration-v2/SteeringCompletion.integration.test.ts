@@ -15,6 +15,8 @@ import {
   ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
+  RunAttemptId,
+  RunId,
   RuntimeRequestId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ThreadId,
@@ -2825,6 +2827,138 @@ it.effect("refuses a limited caller's answer to a turn started above its limit",
       assert.equal(
         (yield* orchestrator.getThreadProjection(threadId)).runtimeRequests[0]?.status,
         "resolved",
+      );
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+// A request keeps the attempt that opened it, whichever attempt its run is on now. A subagent's
+// question can outlive its turn. It then names no run, only the subagent that asked and the root
+// of the attempt that launched it.
+it.effect("answers a request only within the modes of the attempt that opened it", () =>
+  Effect.gen(function* () {
+    const { started, layer, startFirstTurn } = yield* nextTurnSelectionHarness("answer-child");
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const threadId = yield* startFirstTurn;
+      const now = yield* DateTime.now;
+      const first = started[0]!;
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      // The run starts again under supervision. Each attempt has its own root.
+      const supervisedRootNodeId = NodeId.make("node:supervised-root");
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("supervised-attempt"),
+            type: "run-attempt.created",
+            threadId,
+            occurredAt: now,
+            payload: {
+              ...projection.attempts[0]!,
+              id: RunAttemptId.make("attempt:supervised"),
+              attemptOrdinal: 2,
+              rootNodeId: supervisedRootNodeId,
+              startedModes: supervised,
+            },
+          },
+        ],
+      });
+      const answer = Effect.fnUntraced(function* (
+        name: string,
+        rootNodeId: NodeId,
+        parentNodeId = NodeId.make(`node:task:${name}`),
+        runId: RunId | null = null,
+      ) {
+        const nodeId = NodeId.make(`node:question:${name}`);
+        const requestId = RuntimeRequestId.make(`request:${name}`);
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`node:${name}`),
+              type: "node.updated",
+              threadId,
+              nodeId,
+              occurredAt: now,
+              payload: {
+                id: nodeId,
+                threadId,
+                runId,
+                parentNodeId,
+                rootNodeId,
+                kind: "user_input_request",
+                status: "waiting",
+                countsForRun: false,
+                providerThreadId: first.providerThread.id,
+                providerTurnId: null,
+                nativeItemRef: null,
+                runtimeRequestId: requestId,
+                checkpointScopeId: null,
+                startedAt: now,
+                completedAt: null,
+              },
+            },
+            {
+              id: EventId.make(`request:${name}`),
+              type: "runtime-request.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                id: requestId,
+                nodeId,
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "pending",
+                responseCapability: {
+                  type: "live",
+                  providerSessionId: projection.providerSessions[0]!.id,
+                },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            },
+          ],
+        });
+        return yield* orchestrator
+          .dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make(`respond:${name}`),
+            threadId,
+            requestId,
+            answers: { file: "A" },
+          })
+          .pipe(
+            Effect.provideService(DispatchModeLimit, supervised),
+            Effect.as("answered" as const),
+            Effect.catch((error) => Effect.succeed(error._tag)),
+          );
+      });
+
+      // A limited caller reaches no thread above its limit, so the thread is lowered first.
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("lower"),
+        threadId,
+        runtimeMode: "approval-required",
+      });
+      // The run's current attempt is still the first, with full access. The request keeps its own.
+      assert.equal(yield* answer("supervised", supervisedRootNodeId), "answered");
+      const refused = "OrchestratorThreadAboveModeLimitError";
+      assert.equal(yield* answer("broader", first.rootNodeId), refused);
+      // No attempt has this root, and a request right under a root is not a subagent's.
+      assert.equal(yield* answer("unknown", NodeId.make("node:no-root")), refused);
+      assert.equal(yield* answer("own", supervisedRootNodeId, supervisedRootNodeId), refused);
+      // With a run, the request still answers into its own attempt, not the run's current one.
+      const { runId } = first;
+      assert.equal(
+        yield* answer("run", supervisedRootNodeId, supervisedRootNodeId, runId),
+        "answered",
+      );
+      assert.equal(yield* answer("run-broader", first.rootNodeId, undefined, runId), refused);
+      assert.equal(
+        yield* answer("other-run", supervisedRootNodeId, undefined, RunId.make("run:other")),
+        refused,
       );
     }).pipe(Effect.provide(layer));
   }),
