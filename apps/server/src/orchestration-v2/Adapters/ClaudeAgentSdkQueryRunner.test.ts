@@ -424,13 +424,15 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
   );
 
   // A Bash call's shell leads its own group and exits at once, so its `nohup … &` job is
-  // re-parented, in the dead shell's group, before a poll records it.
+  // re-parented, in the dead shell's group, before a poll records it. The CLI writes to the FIFO
+  // the job holds once that shell has exited. macOS hides the environment of its `/bin/sleep`.
   it.effect("stops a job the CLI detached before a poll saw it when the session closes", () =>
     Effect.gen(function* () {
       const cli = fakeClaudeCli(
         [
           'dir=$(dirname "$0")',
-          `perl -e 'setpgrp(0, 0); exec @ARGV' sh -c 'sleep 600 > "$1/alive" & echo $! > "$1/leftover.pid"' sh "$dir"`,
+          `perl -e 'setpgrp(0, 0); exec @ARGV' sh -c 'exec > "$1/alive"; /bin/sleep 600 & echo $! > "$1/leftover.pid"' sh "$dir"`,
+          'echo detached > "$dir/alive"',
           "cat > /dev/null",
         ].join("\n"),
       );
@@ -445,12 +447,11 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
         }),
       );
       const alive = NodeFS.createReadStream(NodePath.join(dir, "alive"));
-      const leftoverStarted = new Promise<void>((resolve) => alive.once("open", () => resolve()));
+      const detached = new Promise<void>((resolve) => alive.once("data", () => resolve()));
       const leftoverStopped = new Promise<void>((resolve) => alive.once("close", () => resolve()));
-      alive.resume();
 
       const session = yield* openFakeCli(cli).pipe(Effect.provide(realQueryRunner));
-      yield* Effect.promise(() => leftoverStarted);
+      yield* Effect.promise(() => detached);
       yield* session.close;
       yield* Effect.promise(() => leftoverStopped);
     }),
@@ -489,6 +490,38 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("Claude CLI pro
         assert.deepStrictEqual(
           (yield* tracker.leftovers).tracked.map((row) => row.pid),
           [1300],
+        );
+      });
+    },
+  );
+
+  it.effect(
+    "lists a job beside the CLI only if the close read it as the same process, with its finer start",
+    () => {
+      const cli = processRow(1000, 10, 0);
+      const detached = { ...processRow(1300, 1, 1), startTimeMicros: 1_000_001 };
+      const tables = [
+        [cli, detached, processRow(1400, 1, 1)],
+        [cli, detached, processRow(1400, 1, 1), processRow(1600, 1, 1)],
+        // After the CLI exited, a `ps` fallback with whole seconds only. Another process took pid
+        // 1400 a second after its job started, and 1500 is new.
+        [
+          processRow(1300, 1, 1),
+          processRow(1400, 1, 2),
+          processRow(1500, 1, 2),
+          processRow(1600, 1, 1),
+        ],
+      ];
+      const tracker = makeClaudeDescendantPoll(Effect.sync(() => tables.shift() ?? [])).track(1000);
+      return Effect.gen(function* () {
+        // Only the close's read is kept: 1600 ran beside the CLI in a later read that was not one.
+        yield* tracker.closing;
+        yield* tracker.refresh;
+        const { startedSince, besideCli } = yield* tracker.leftovers;
+        // The close's finer start time outlasts the fallback, so the signal can require it.
+        assert.deepStrictEqual(
+          startedSince.filter((row) => besideCli.has(row.pid)),
+          [detached],
         );
       });
     },
