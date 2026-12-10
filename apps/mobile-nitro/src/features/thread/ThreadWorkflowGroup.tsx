@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   isActiveSubagentStatus,
+  workflowMemberCachedLabel,
   type RuntimeSubagent,
   type SubagentWorkflowGroup,
 } from "@t3tools/client-runtime/state/subagentRuntime";
@@ -272,7 +273,8 @@ function WorkflowMemberRow(props: {
   const labels = [metadata.model, metadata.effort].filter(
     (value): value is string => value !== null,
   );
-  const elapsed = useElapsedLabel(member);
+  const duration = useElapsedLabel(member);
+  const elapsed = member.cached ? workflowMemberCachedLabel(m) : duration;
 
   const row = (
     <View
