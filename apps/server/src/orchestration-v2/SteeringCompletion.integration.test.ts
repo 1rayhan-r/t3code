@@ -34,6 +34,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
@@ -1779,8 +1780,13 @@ it.effect.each(declinedSteerTimings)(
 );
 
 // regression: #41509 a declined steer of a delegated completion wake must still queue the wake
-it.effect("queues a delegated completion wake whose steer the provider declined", () =>
+it.effect.each([
+  "queues a delegated completion wake",
+  "queues no turn for a delegated completion wake that lost its result,",
+] as const)("%s whose steer the provider declined", (title) =>
   Effect.gen(function* () {
+    const withdrawn = title !== "queues a delegated completion wake";
+    let duringSteer: Effect.Effect<void> = Effect.void;
     const { events, started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
       "steering-declined-delegated-completion",
       false,
@@ -1789,12 +1795,16 @@ it.effect("queues a delegated completion wake whose steer the provider declined"
       true,
       undefined,
       (turn) =>
-        Effect.fail(
-          new ProviderAdapter.ProviderAdapterSteerDeclinedError({
-            driver,
-            providerThreadId: turn.providerThread.id,
-            providerTurnId: turn.providerTurnId,
-          }),
+        Effect.suspend(() => duringSteer).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+                driver,
+                providerThreadId: turn.providerThread.id,
+                providerTurnId: turn.providerTurnId,
+              }),
+            ),
+          ),
         ),
     );
     yield* Effect.gen(function* () {
@@ -1804,10 +1814,42 @@ it.effect("queues a delegated completion wake whose steer the provider declined"
       const first = started[0]!;
       const messageId = MessageId.make("message:declined-wake");
       const taskId = NodeId.make("task:declined-wake");
+      const siblingId = NodeId.make("task:declined-sibling");
       const parentRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
         (run) => run.id === first.runId,
       )!;
       const now = yield* DateTime.now;
+      const taskEvent = (id: NodeId, state: "claimed" | "pending") => ({
+        id: EventId.make(`event:declined-wake:${id}`),
+        type: "subagent.updated" as const,
+        threadId,
+        runId: first.runId,
+        nodeId: id,
+        occurredAt: now,
+        payload: {
+          id,
+          threadId,
+          runId: first.runId,
+          parentNodeId: first.rootNodeId,
+          origin: "app_owned" as const,
+          createdBy: "agent" as const,
+          driver,
+          providerInstanceId: instanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          nativeTaskRef: null,
+          prompt: "Do background work",
+          title: "Background test",
+          model: null,
+          completionWake: "always" as const,
+          completionDelivery: { state, observedByRunId: null },
+          status: "completed" as const,
+          result: "done",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        },
+      });
       yield* (yield* EventSink.EventSinkV2).write({
         events: [
           {
@@ -1825,37 +1867,9 @@ it.effect("queues a delegated completion wake whose steer the provider declined"
               },
             },
           },
-          {
-            id: EventId.make("event:declined-wake:task"),
-            type: "subagent.updated",
-            threadId,
-            runId: first.runId,
-            nodeId: taskId,
-            occurredAt: now,
-            payload: {
-              id: taskId,
-              threadId,
-              runId: first.runId,
-              parentNodeId: first.rootNodeId,
-              origin: "app_owned",
-              createdBy: "agent",
-              driver,
-              providerInstanceId: instanceId,
-              providerThreadId: null,
-              childThreadId: null,
-              nativeTaskRef: null,
-              prompt: "Do background work",
-              title: "Background test",
-              model: null,
-              completionWake: "always",
-              completionDelivery: { state: "claimed", observedByRunId: null },
-              status: "completed",
-              result: "done",
-              startedAt: now,
-              completedAt: now,
-              updatedAt: now,
-            },
-          },
+          taskEvent(taskId, "claimed"),
+          // A sibling's result that ended too late to join this wake.
+          ...(withdrawn ? [taskEvent(siblingId, "pending")] : []),
         ],
       });
       yield* orchestrator.dispatch({
@@ -1870,6 +1884,17 @@ it.effect("queues a delegated completion wake whose steer the provider declined"
         createdBy: "agent",
         creationSource: "server",
       });
+      // What a confirmed cancel does to the result, here after the steer was handed over.
+      if (withdrawn) {
+        duringSteer = orchestrator
+          .dispatch({
+            type: "delegated_task.completion-delivery.dispose",
+            commandId: CommandId.make("withdraw"),
+            parentThreadId: threadId,
+            taskId,
+          })
+          .pipe(Effect.asVoid, Effect.orDie);
+      }
       yield* worker.drain();
       const effects = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(
         CommandId.make("wake"),
@@ -1883,7 +1908,13 @@ it.effect("queues a delegated completion wake whose steer the provider declined"
       const queued = pending.runs.find(
         (run) => run.userMessageId === messageId && run.id !== first.runId,
       );
-      assert.equal(queued?.status, "queued");
+      assert.equal(queued?.status, withdrawn ? undefined : "queued");
+      if (withdrawn) {
+        // The sibling's result gets the next wake.
+        const next = pending.runs.find((run) => run.id === first.runId)?.delegatedCompletion
+          ?.delivery;
+        assert.deepEqual([next?.generation, next?.taskIds], [2, [siblingId]]);
+      }
 
       const turn = pending.providerTurns[0]!;
       const settled = yield* orchestrator.streamDomainEvents.pipe(
@@ -1916,9 +1947,149 @@ it.effect("queues a delegated completion wake whose steer the provider declined"
       yield* worker.drain();
       yield* orchestrator.resumeQueuedRuns;
       yield* worker.drain();
-      assert.equal(started[1]?.message.messageId, messageId, "the parent was never woken");
+      assert.deepEqual(
+        started.slice(1).map((next) => next.message.messageId),
+        withdrawn ? [] : [messageId],
+        withdrawn ? "a wake with no result ran a turn" : "the parent was never woken",
+      );
     }).pipe(Effect.provide(layer));
   }),
+);
+
+it.effect.each([
+  "before a worker takes it",
+  "after a worker takes it",
+  "while it is sent",
+] as const)(
+  "a steered wake names the results it still carries when one is withdrawn %s",
+  (withdrawal) =>
+    Effect.gen(function* () {
+      const sent = withdrawal === "while it is sent";
+      let duringSteer: Effect.Effect<void> = Effect.void;
+      const { started, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+        `steering-withdrawn-${withdrawal.replaceAll(" ", "-")}`,
+        false,
+        true,
+        Effect.void,
+        true,
+        undefined,
+        () => Effect.suspend(() => duringSteer),
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const threadId = yield* startFirstTurn;
+        const first = started[0]!;
+        const messageId = MessageId.make("message:shared-wake");
+        const withdrawn = NodeId.make("task:withdrawn");
+        const kept = NodeId.make("task:kept");
+        const taskIds = [withdrawn, kept];
+        const parentRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.id === first.runId,
+        )!;
+        const now = yield* DateTime.now;
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            {
+              id: EventId.make("event:shared-wake:cohort"),
+              type: "run.updated",
+              threadId,
+              runId: first.runId,
+              occurredAt: now,
+              payload: {
+                ...parentRun,
+                delegatedCompletion: {
+                  disposition: "open",
+                  nextGeneration: 2,
+                  delivery: { generation: 1, messageId, taskIds },
+                },
+              },
+            },
+            ...taskIds.map((id) => ({
+              id: EventId.make(`event:shared-wake:${id}`),
+              type: "subagent.updated" as const,
+              threadId,
+              runId: first.runId,
+              nodeId: id,
+              occurredAt: now,
+              payload: {
+                id,
+                threadId,
+                runId: first.runId,
+                parentNodeId: first.rootNodeId,
+                origin: "app_owned" as const,
+                createdBy: "agent" as const,
+                driver,
+                providerInstanceId: instanceId,
+                providerThreadId: null,
+                childThreadId: null,
+                nativeTaskRef: null,
+                prompt: "Do background work",
+                title: null,
+                model: null,
+                completionWake: "always" as const,
+                completionDelivery: { state: "claimed" as const, observedByRunId: null },
+                status: "completed" as const,
+                result: `result of ${id}`,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+              },
+            })),
+          ],
+        });
+        // The wake steers the running turn; its steer waits for the worker.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("wake"),
+          threadId,
+          messageId,
+          text: "result of task:withdrawn and result of task:kept",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          delegatedCompletion: { parentRunId: first.runId, generation: 1, taskIds },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+        // What a cancel whose stop was confirmed does for a result that had claimed the wake.
+        const withdraw = orchestrator
+          .dispatch({
+            type: "delegated_task.completion-delivery.dispose",
+            commandId: CommandId.make("withdraw"),
+            parentThreadId: threadId,
+            taskId: withdrawn,
+          })
+          .pipe(Effect.asVoid, Effect.orDie);
+        if (sent) duringSteer = withdraw;
+        else if (withdrawal === "before a worker takes it") yield* withdraw;
+        else {
+          // The withdrawal commits while a worker holds the steer it has not handed over yet.
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const workerId = "worker:holds-the-steer";
+          const held = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+          assert.equal(held.request.type, "provider-turn.steer");
+          yield* withdraw;
+          yield* outbox.retry({ effectId: held.id, workerId, error: "retried", delayMs: 0 });
+        }
+        yield* worker.drain();
+
+        // The provider is told once. A wake not handed over yet names only the result still
+        // owed; one handed over keeps what the agent was told. The sibling is delivered always.
+        assert.equal(steered.length, 1);
+        assert.include(steered[0], "result of task:kept");
+        assert.equal(steered[0]!.includes("task:withdrawn"), sent);
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        const wake = after.messages.find((message) => message.id === messageId);
+        assert.equal(wake?.text, steered[0]);
+        assert.deepEqual(wake?.delegatedCompletion?.taskIds, sent ? taskIds : [kept]);
+        assert.deepEqual(
+          taskIds.map(
+            (id) => after.subagents.find((task) => task.id === id)?.completionDelivery?.state,
+          ),
+          ["disposed", "delivered"],
+        );
+      }).pipe(Effect.provide(layer));
+    }),
 );
 
 // regression: #51965 a delegated completion acknowledged as queued is lost when the provider reconnects

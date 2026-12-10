@@ -14,6 +14,7 @@ import {
   promptTitle,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
+  canUseSubagentStopTarget,
   deriveThreadSubagentsOverview,
   hasAnyThreadSubagents,
   resolveOverviewSubagentStopTarget,
@@ -211,9 +212,21 @@ function StopButton(props: {
     orchestrationEnvironment.stopWorkflow.permissionAtom(props.environmentId),
   );
   const canInterrupt = useEnvironmentScope(props.environmentId, AuthOrchestrationOperateScope);
+  const remoteTaskStop = useAtomValue(
+    serverEnvironment.configValueAtom(props.environmentId),
+    (config) => config?.environment.capabilities.remoteTaskStop === true,
+  );
   const [phase, setPhase] = useState<"idle" | "confirming" | "stopping">("idle");
   const workflow = target?.kind === "workflow";
-  if (target === null || !(workflow ? canStopWorkflow : canInterrupt)) return null;
+  if (
+    target === null ||
+    !canUseSubagentStopTarget(target, {
+      operate: canInterrupt,
+      operateWorkflow: canStopWorkflow,
+      remoteTaskStop,
+    })
+  )
+    return null;
   const busy = phase !== "idle";
   const label =
     props.subagent !== null
