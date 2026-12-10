@@ -332,7 +332,13 @@ function AboutVersionSection() {
   };
 
   const action = updateState ? resolveDesktopUpdateButtonAction(updateState) : "none";
-  const buttonTooltip = updateState ? getDesktopUpdateButtonTooltip(updateState, messages) : null;
+  const disabledReason = getDesktopUpdateDisabledReason(updateState, updatesDenial, messages);
+  const buttonTooltip =
+    action === "none" && disabledReason !== null
+      ? null
+      : updateState
+        ? getDesktopUpdateButtonTooltip(updateState, messages)
+        : null;
   const buttonDisabled =
     action === "none"
       ? !canCheckForUpdate(updateState)
@@ -350,8 +356,7 @@ function AboutVersionSection() {
   const description =
     action === "download" || action === "install"
       ? gt`Update available.`
-      : (getDesktopUpdateDisabledReason(updateState, updatesDenial, messages) ??
-        gt`Current version of the application.`);
+      : (disabledReason ?? gt`Current version of the application.`);
 
   return (
     <>
