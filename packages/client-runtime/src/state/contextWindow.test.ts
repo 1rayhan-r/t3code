@@ -14,7 +14,15 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { compactBeforeSendTokens } from "./contextWindow.ts";
+import {
+  compactBeforeSendTokens,
+  contextWindowSharePercent,
+  deriveContextWindowBreakdown,
+  deriveLatestContextWindowSnapshot,
+  deriveThreadContextWindowBreakdown,
+  formatContextWindowInputCacheDetail,
+  resolveContextWindowSeverity,
+} from "./contextWindow.ts";
 import type { ThreadStructure } from "./models.ts";
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 
@@ -202,5 +210,247 @@ describe("compactBeforeSendTokens", () => {
     expect(compactBeforeSendTokens(sendInput(overrides as Parameters<typeof sendInput>[0]))).toBe(
       expected ? 293_611 : null,
     );
+  });
+});
+
+describe("deriveContextWindowBreakdown", () => {
+  const providerThreadId = ProviderThreadId.make("provider-thread-1");
+
+  it("keeps snapshot counters unit-consistent and separates matching latest turn totals", () => {
+    const updatedAt = "2026-10-30T14:25:00.000Z";
+    const snapshot = deriveLatestContextWindowSnapshot([], {
+      usedTokens: 52_000,
+      maxTokens: 200_000,
+      inputTokens: 50_000,
+      cachedInputTokens: 40_000,
+      outputTokens: 2_000,
+      reasoningOutputTokens: 500,
+      updatedAt,
+    });
+    expect(snapshot?.source).toBe("turn-usage");
+
+    const breakdown = deriveContextWindowBreakdown(
+      snapshot!,
+      [
+        {
+          providerThreadId,
+          tokenUsage: {
+            usedTokens: 52_000,
+            maxTokens: 200_000,
+            inputTokens: 50_000,
+            cachedInputTokens: 40_000,
+            outputTokens: 2_000,
+            reasoningOutputTokens: 500,
+            updatedAt,
+          },
+          turnTokenUsage: {
+            usageStatus: "complete",
+            usageScope: "main_agent",
+            hasSubagents: false,
+            inputTokens: 240_000,
+            cachedInputTokens: 180_000,
+            cacheCreationTokens: 35_000,
+            outputTokens: 9_000,
+            reasoningTokens: 1_500,
+          },
+        },
+      ],
+      { id: providerThreadId },
+    );
+
+    expect(breakdown.inputTokens).toBe(50_000);
+    expect(breakdown.cachedInputTokens).toBe(40_000);
+    expect(breakdown.outputTokens).toBe(2_000);
+    expect(breakdown.remainingTokens).toBe(148_000);
+    expect(breakdown.severity).toBe("normal");
+    expect(breakdown.latestTurnTotals).toEqual({
+      inputTokens: 240_000,
+      cachedInputTokens: 180_000,
+      cacheWriteTokens: 35_000,
+      outputTokens: 9_000,
+      reasoningTokens: 1_500,
+    });
+    expect(contextWindowSharePercent(breakdown.inputTokens!, breakdown.maxTokens)).toBe(25);
+    expect(contextWindowSharePercent(breakdown.outputTokens!, breakdown.maxTokens)).toBe(1);
+    expect(contextWindowSharePercent(breakdown.remainingTokens!, breakdown.maxTokens)).toBe(74);
+    expect(
+      contextWindowSharePercent(breakdown.inputTokens!, breakdown.maxTokens)! +
+        contextWindowSharePercent(breakdown.outputTokens!, breakdown.maxTokens)! +
+        contextWindowSharePercent(breakdown.remainingTokens!, breakdown.maxTokens)!,
+    ).toBe(100);
+    expect(
+      formatContextWindowInputCacheDetail({
+        cachedInputTokens: breakdown.cachedInputTokens,
+        locale: "en-US",
+      }),
+    ).toBe("incl. 40,000 cached");
+    expect(
+      formatContextWindowInputCacheDetail({
+        cachedInputTokens: breakdown.latestTurnTotals!.cachedInputTokens,
+        cacheWriteTokens: breakdown.latestTurnTotals!.cacheWriteTokens,
+        locale: "en-US",
+      }),
+    ).toBe("incl. 180,000 cached, 35,000 cache write");
+    expect(
+      formatContextWindowInputCacheDetail({
+        cachedInputTokens: null,
+        cacheWriteTokens: 35_000,
+        locale: "en-US",
+      }),
+    ).toBe("incl. 35,000 cache write");
+    expect(
+      formatContextWindowInputCacheDetail({
+        cachedInputTokens: 0,
+        cacheWriteTokens: 0,
+        locale: "en-US",
+      }),
+    ).toBeNull();
+  });
+
+  it("does not leak Turn N-1 cumulative totals while Turn N is streaming", () => {
+    const turn1At = "2026-10-30T14:20:00.000Z";
+    const turn2At = "2026-10-30T14:25:00.000Z";
+    const snapshot = deriveLatestContextWindowSnapshot([], {
+      usedTokens: 60_000,
+      maxTokens: 200_000,
+      inputTokens: 59_000,
+      cachedInputTokens: 45_000,
+      outputTokens: 1_000,
+      updatedAt: turn2At,
+    });
+
+    const breakdown = deriveContextWindowBreakdown(
+      snapshot!,
+      [
+        {
+          providerThreadId,
+          tokenUsage: { usedTokens: 40_000, maxTokens: 200_000, updatedAt: turn1At },
+          turnTokenUsage: {
+            usageStatus: "complete",
+            usageScope: "main_agent",
+            hasSubagents: false,
+            inputTokens: 120_000,
+            cacheCreationTokens: 25_000,
+            outputTokens: 4_000,
+          },
+        },
+        {
+          providerThreadId,
+          tokenUsage: {
+            usedTokens: 60_000,
+            maxTokens: 200_000,
+            inputTokens: 59_000,
+            cachedInputTokens: 45_000,
+            outputTokens: 1_000,
+            updatedAt: turn2At,
+          },
+        },
+      ],
+      { id: providerThreadId },
+    );
+
+    expect(breakdown.inputTokens).toBe(59_000);
+    expect(breakdown.latestTurnTotals).toBeNull();
+  });
+
+  it("does not leak pre-compaction totals on compaction or local-command snapshots", () => {
+    const turn1At = "2026-10-30T14:20:00.000Z";
+    const compactedAt = DateTime.makeUnsafe("2026-10-30T14:25:00.000Z");
+    const compactionSnapshot = deriveLatestContextWindowSnapshot(
+      [
+        {
+          item: {
+            type: "compaction",
+            status: "completed",
+            providerThreadId,
+            afterTokenCount: 12_000,
+            completedAt: compactedAt,
+            updatedAt: compactedAt,
+          } as never,
+        },
+      ],
+      { usedTokens: 180_000, maxTokens: 200_000, updatedAt: turn1At },
+      { id: providerThreadId, contextUsage: null, updatedAt: compactedAt },
+    );
+    expect(compactionSnapshot?.source).toBe("compaction");
+
+    const compactionBreakdown = deriveContextWindowBreakdown(
+      compactionSnapshot!,
+      [
+        {
+          providerThreadId,
+          tokenUsage: { usedTokens: 180_000, maxTokens: 200_000, updatedAt: turn1At },
+          turnTokenUsage: {
+            usageStatus: "complete",
+            usageScope: "main_agent",
+            hasSubagents: false,
+            inputTokens: 500_000,
+            cacheCreationTokens: 50_000,
+            outputTokens: 10_000,
+          },
+        },
+      ],
+      { id: providerThreadId },
+    );
+    expect(compactionBreakdown.source).toBe("compaction");
+    expect(compactionBreakdown.inputTokens).toBeNull();
+    expect(compactionBreakdown.latestTurnTotals).toBeNull();
+    expect(compactionBreakdown.hasDetails).toBe(false);
+
+    const localCommandAt = "2026-10-30T14:25:00.000Z";
+    const localCommandSnapshot = deriveLatestContextWindowSnapshot([], {
+      usedTokens: 12_000,
+      maxTokens: 200_000,
+      updatedAt: localCommandAt,
+    });
+    const localCommandBreakdown = deriveContextWindowBreakdown(
+      localCommandSnapshot!,
+      [
+        {
+          providerThreadId,
+          tokenUsage: { usedTokens: 12_000, maxTokens: 200_000, updatedAt: localCommandAt },
+          turnTokenUsage: {
+            usageStatus: "complete",
+            usageScope: "main_agent",
+            hasSubagents: false,
+            localCommand: true,
+            inputTokens: 90_000,
+            outputTokens: 1_000,
+          },
+        },
+      ],
+      { id: providerThreadId },
+    );
+    expect(localCommandBreakdown.latestTurnTotals).toBeNull();
+    expect(localCommandBreakdown.hasDetails).toBe(false);
+  });
+
+  it("shares severity thresholds and thread projection breakdown derivation", () => {
+    expect(resolveContextWindowSeverity(null)).toBe("normal");
+    expect(resolveContextWindowSeverity(79.4)).toBe("normal");
+    expect(resolveContextWindowSeverity(80)).toBe("warning");
+    expect(resolveContextWindowSeverity(89.4)).toBe("warning");
+    expect(resolveContextWindowSeverity(90)).toBe("danger");
+
+    const input = sendInput({ usedTokens: 180_000 });
+    const projection = {
+      ...input.projection,
+      providerTurns: [
+        {
+          providerThreadId: input.projection.thread.activeProviderThreadId!,
+          tokenUsage: {
+            usedTokens: 180_000,
+            maxTokens: 200_000,
+            inputTokens: 175_000,
+            outputTokens: 5_000,
+            updatedAt: lastTurnAt,
+          },
+        },
+      ],
+    } as unknown as ThreadStructure;
+    const breakdown = deriveThreadContextWindowBreakdown(projection);
+    expect(breakdown?.severity).toBe("danger");
+    expect(breakdown?.remainingTokens).toBe(20_000);
+    expect(breakdown?.hasDetails).toBe(true);
   });
 });

@@ -51,6 +51,7 @@ interface ComposerPrimaryActionsProps {
   followUpBehavior?: "queue" | "steer";
   canSteer?: boolean;
   alternateShortcutLabel?: string | null;
+  stopShortcutLabel?: string | null;
   /** Dictation is running; Send finishes it and submits once the transcript lands. */
   voiceInputActive?: boolean;
   isSendBusy: boolean;
@@ -144,6 +145,8 @@ function StopGenerationButton({
   stopPhase,
   canOperateThread,
   insidePendingAction,
+  compact = false,
+  stopShortcutLabel = null,
   preserveComposerFocusOnPointerDown,
   onStopRequested,
   onInterrupt,
@@ -151,12 +154,16 @@ function StopGenerationButton({
   stopPhase: StopPhase;
   canOperateThread: boolean;
   insidePendingAction: boolean;
+  compact?: boolean;
+  stopShortcutLabel?: string | null;
   preserveComposerFocusOnPointerDown: boolean;
   onStopRequested: () => void;
   onInterrupt: () => void;
 }) {
   const gt = useGT();
   const isStopDisabled = stopPhase === "pending";
+  const showShortcutHint =
+    !insidePendingAction && !compact && stopPhase !== "pending" && Boolean(stopShortcutLabel);
   return (
     <SharedTooltipTrigger
       render={
@@ -164,7 +171,11 @@ function StopGenerationButton({
           type="button"
           className={cn(
             "flex shrink-0 cursor-pointer items-center justify-center rounded-full bg-destructive/90 text-white shadow-xs shadow-destructive/24 inset-shadow-control-highlight transition-colors duration-150 hover:bg-destructive active:inset-shadow-control-pressed active:shadow-none disabled:cursor-default disabled:opacity-64 disabled:hover:bg-destructive/90 [&_svg]:pointer-events-none",
-            insidePendingAction ? "size-8 sm:size-7" : "size-8 sm:h-8 sm:w-8",
+            insidePendingAction
+              ? "size-8 sm:size-7"
+              : showShortcutHint
+                ? "h-8 gap-1.5 px-2.5 pointer-coarse:size-8 pointer-coarse:gap-0 pointer-coarse:px-0"
+                : "size-8 sm:h-8 sm:w-8",
           )}
           onPointerDown={preserveComposerFocusOnPointerDown ? preventPointerFocus : undefined}
           disabled={!canOperateThread || isStopDisabled}
@@ -179,12 +190,22 @@ function StopGenerationButton({
       label={
         stopPhase === "pending"
           ? gt`Stopping…`
-          : gt({ context: "verb, stops the running agent" })`Interrupt`
+          : stopShortcutLabel
+            ? gt`Interrupt (${{ shortcut: stopShortcutLabel }})`
+            : gt({ context: "verb, stops the running agent" })`Interrupt`
       }
     >
       <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
         <rect x="2" y="2" width="8" height="8" rx="1.5" />
       </svg>
+      {showShortcutHint ? (
+        <kbd
+          aria-hidden="true"
+          className="font-sans text-2xs leading-none font-medium text-white/80 pointer-coarse:hidden"
+        >
+          {stopShortcutLabel}
+        </kbd>
+      ) : null}
     </SharedTooltipTrigger>
   );
 }
@@ -251,6 +272,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   followUpBehavior = "steer",
   canSteer = true,
   alternateShortcutLabel = null,
+  stopShortcutLabel = null,
   voiceInputActive = false,
   isSendBusy,
   isSendHeld = false,
@@ -299,6 +321,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
       stopPhase={stopPhase}
       canOperateThread={canOperateThread}
       insidePendingAction={insidePendingAction}
+      compact={compact}
+      stopShortcutLabel={stopShortcutLabel}
       preserveComposerFocusOnPointerDown={preserveComposerFocusOnPointerDown}
       onStopRequested={() => setStopPhase("pending")}
       onInterrupt={onInterrupt}

@@ -1,4 +1,5 @@
 import {
+  isDeliveredProviderTurn,
   resolveIdleCompaction,
   type ModelSelection,
   type OrchestrationV2ProviderTurn,
@@ -14,6 +15,8 @@ import {
   isClaudeResumeCompactionQuestion,
 } from "@t3tools/shared/claudeCompaction";
 import * as DateTime from "effect/DateTime";
+import { mFallback, msg } from "gt-i18n";
+import type { M } from "gt-i18n";
 
 import { resolvePendingHandoff } from "../handoff.ts";
 import type { ThreadStructure, ThreadStructureTurnItem } from "./models.ts";
@@ -35,7 +38,15 @@ type NullableContextWindowUsage = {
     : ThreadTokenUsageSnapshot[Key];
 };
 
+const CONTEXT_WINDOW_WARNING_PERCENT = 80;
+const CONTEXT_WINDOW_DANGER_PERCENT = 90;
+
+export type ContextWindowSeverity = "normal" | "warning" | "danger";
+
+export type ContextWindowSnapshotSource = "turn-usage" | "compaction";
+
 export type ContextWindowSnapshot = NullableContextWindowUsage & {
+  readonly source: ContextWindowSnapshotSource;
   readonly remainingTokens: number | null;
   readonly usedPercentage: number | null;
   readonly remainingPercentage: number | null;
@@ -43,7 +54,7 @@ export type ContextWindowSnapshot = NullableContextWindowUsage & {
 };
 
 /** Provider turns outside rewound runs, whose usage describes context the conversation dropped. */
-export function keptProviderTurns(
+function keptProviderTurns(
   projection: Pick<ThreadStructure, "providerTurns" | "runs" | "attempts">,
 ): ThreadStructure["providerTurns"] {
   const rolledBackRuns = new Set(
@@ -58,6 +69,235 @@ export function keptProviderTurns(
   return projection.providerTurns.filter(
     (turn) => turn.runAttemptId === null || !discardedAttempts.has(turn.runAttemptId),
   );
+}
+
+export interface ContextWindowTurnTotals {
+  readonly inputTokens: number | null;
+  readonly cachedInputTokens: number | null;
+  readonly cacheWriteTokens: number | null;
+  readonly outputTokens: number | null;
+  readonly reasoningTokens: number | null;
+}
+
+export interface ContextWindowBreakdown {
+  readonly source: ContextWindowSnapshotSource;
+  readonly usedTokens: number;
+  readonly maxTokens: number | null;
+  readonly usedPercentage: number | null;
+  readonly remainingTokens: number | null;
+  readonly remainingPercentage: number | null;
+  readonly severity: ContextWindowSeverity;
+  readonly inputTokens: number | null;
+  readonly cachedInputTokens: number | null;
+  readonly outputTokens: number | null;
+  readonly reasoningOutputTokens: number | null;
+  readonly autoCompactThreshold: number | null;
+  /** Cumulative counters from the same turn that produced this snapshot; never divide by maxTokens. */
+  readonly latestTurnTotals: ContextWindowTurnTotals | null;
+  readonly hasDetails: boolean;
+}
+
+export interface ThreadContextWindowState {
+  readonly liveUsage: OrchestrationV2ProviderTurnTokenUsage | null;
+  readonly snapshot: ContextWindowSnapshot | null;
+  readonly breakdown: ContextWindowBreakdown | null;
+}
+
+export function resolveContextWindowSeverity(usedPercentage: number | null): ContextWindowSeverity {
+  if (usedPercentage === null) return "normal";
+  const rounded = Math.round(Math.max(0, Math.min(100, usedPercentage)));
+  if (rounded >= CONTEXT_WINDOW_DANGER_PERCENT) return "danger";
+  if (rounded >= CONTEXT_WINDOW_WARNING_PERCENT) return "warning";
+  return "normal";
+}
+
+export function contextWindowSharePercent(tokens: number, maxTokens: number | null): number | null {
+  if (maxTokens === null || maxTokens <= 0) return null;
+  return Math.round(Math.max(0, Math.min(100, (tokens / maxTokens) * 100)));
+}
+
+/** Formats cache read/write token counts that are subsets of `inputTokens` as one sub-detail line. */
+export function formatContextWindowInputCacheDetail(
+  input: {
+    readonly cachedInputTokens: number | null;
+    readonly cacheWriteTokens?: number | null;
+    readonly locale: string | undefined;
+  },
+  resolve: M = mFallback,
+): string | null {
+  const cached =
+    input.cachedInputTokens !== null && input.cachedInputTokens > 0
+      ? input.cachedInputTokens.toLocaleString(input.locale)
+      : null;
+  const written =
+    input.cacheWriteTokens != null && input.cacheWriteTokens > 0
+      ? input.cacheWriteTokens.toLocaleString(input.locale)
+      : null;
+  if (cached !== null && written !== null) {
+    return resolve(msg`incl. ${{ cached }} cached, ${{ written }} cache write`);
+  }
+  if (cached !== null) {
+    return resolve(msg`incl. ${{ tokens: cached }} cached`);
+  }
+  if (written !== null) {
+    return resolve(msg`incl. ${{ tokens: written }} cache write`);
+  }
+  return null;
+}
+
+/**
+ * Derives a unit-consistent context-window breakdown from the latest snapshot.
+ * Context-window rows come strictly from the single-request snapshot; cumulative counters
+ * from the exact same turn are exposed separately in `latestTurnTotals`.
+ */
+export function deriveContextWindowBreakdown(
+  snapshot: ContextWindowSnapshot,
+  turns: ReadonlyArray<
+    Pick<
+      OrchestrationV2ProviderTurn,
+      "providerThreadId" | "tokenUsage" | "turnTokenUsage" | "promptDropped"
+    >
+  >,
+  providerThread?: Pick<OrchestrationV2ProviderThread, "id"> | null,
+): ContextWindowBreakdown {
+  const maxTokens =
+    snapshot.maxTokens != null && snapshot.maxTokens > 0 ? snapshot.maxTokens : null;
+  const usedPercentage =
+    maxTokens !== null && snapshot.usedPercentage !== null
+      ? Math.max(0, Math.min(100, snapshot.usedPercentage))
+      : null;
+  const remainingTokens =
+    maxTokens !== null
+      ? (snapshot.remainingTokens ?? Math.max(0, Math.round(maxTokens - snapshot.usedTokens)))
+      : null;
+  const remainingPercentage = usedPercentage !== null ? Math.max(0, 100 - usedPercentage) : null;
+
+  let latestTurnTotals: ContextWindowTurnTotals | null = null;
+  if (snapshot.source === "turn-usage") {
+    let matchingTurn: (typeof turns)[number] | null = null;
+    for (const turn of turns) {
+      if (!isDeliveredProviderTurn(turn)) continue;
+      if (providerThread != null && turn.providerThreadId !== providerThread.id) continue;
+      if (turn.tokenUsage === undefined) continue;
+      if (
+        matchingTurn === null ||
+        Date.parse(turn.tokenUsage.updatedAt) >= Date.parse(matchingTurn.tokenUsage!.updatedAt)
+      ) {
+        matchingTurn = turn;
+      }
+    }
+
+    const turnUsage =
+      matchingTurn !== null &&
+      matchingTurn.tokenUsage?.updatedAt === snapshot.updatedAt &&
+      matchingTurn.tokenUsage.usedTokens === snapshot.usedTokens &&
+      matchingTurn.turnTokenUsage !== undefined &&
+      matchingTurn.turnTokenUsage.usageStatus !== "unavailable" &&
+      matchingTurn.turnTokenUsage.localCommand !== true
+        ? matchingTurn.turnTokenUsage
+        : undefined;
+
+    if (turnUsage !== undefined) {
+      const totals: ContextWindowTurnTotals = {
+        inputTokens: asFiniteNumber(turnUsage.inputTokens),
+        cachedInputTokens: asFiniteNumber(turnUsage.cachedInputTokens),
+        cacheWriteTokens: asFiniteNumber(turnUsage.cacheCreationTokens),
+        outputTokens: asFiniteNumber(turnUsage.outputTokens),
+        reasoningTokens: asFiniteNumber(turnUsage.reasoningTokens),
+      };
+      if (
+        totals.inputTokens !== null ||
+        totals.cachedInputTokens !== null ||
+        totals.cacheWriteTokens !== null ||
+        totals.outputTokens !== null
+      ) {
+        latestTurnTotals = totals;
+      }
+    }
+  }
+
+  const inputTokens = snapshot.inputTokens ?? null;
+  const cachedInputTokens = snapshot.cachedInputTokens ?? null;
+  const outputTokens = snapshot.outputTokens ?? null;
+  const reasoningOutputTokens = snapshot.reasoningOutputTokens ?? null;
+  const hasDetails =
+    inputTokens !== null ||
+    cachedInputTokens !== null ||
+    outputTokens !== null ||
+    latestTurnTotals !== null;
+
+  return {
+    source: snapshot.source,
+    usedTokens: snapshot.usedTokens,
+    maxTokens,
+    usedPercentage,
+    remainingTokens,
+    remainingPercentage,
+    severity: resolveContextWindowSeverity(usedPercentage),
+    inputTokens,
+    cachedInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    autoCompactThreshold: snapshot.autoCompactThreshold ?? null,
+    latestTurnTotals,
+    hasDetails,
+  };
+}
+
+export function deriveThreadContextWindowState(
+  projection:
+    | Pick<
+        ThreadStructure,
+        | "thread"
+        | "contextTransfers"
+        | "providerThreads"
+        | "providerTurns"
+        | "runs"
+        | "attempts"
+        | "visibleTurnItems"
+      >
+    | null
+    | undefined,
+  visibleTurnItems?: ReadonlyArray<{ readonly item: ThreadStructureTurnItem }>,
+): ThreadContextWindowState {
+  if (projection == null) {
+    return { liveUsage: null, snapshot: null, breakdown: null };
+  }
+  const activeProviderThread =
+    projection.providerThreads.find(
+      (thread) => thread.id === projection.thread.activeProviderThreadId,
+    ) ?? null;
+  const providerTurns = keptProviderTurns(projection);
+  const liveUsage = latestProviderTurnTokenUsage(providerTurns, projection, activeProviderThread);
+  const snapshot = deriveLatestContextWindowSnapshot(
+    visibleTurnItems ?? projection.visibleTurnItems,
+    liveUsage,
+    activeProviderThread,
+  );
+  const breakdown =
+    snapshot === null
+      ? null
+      : deriveContextWindowBreakdown(snapshot, providerTurns, activeProviderThread);
+  return { liveUsage, snapshot, breakdown };
+}
+
+export function deriveThreadContextWindowBreakdown(
+  projection:
+    | Pick<
+        ThreadStructure,
+        | "thread"
+        | "contextTransfers"
+        | "providerThreads"
+        | "providerTurns"
+        | "runs"
+        | "attempts"
+        | "visibleTurnItems"
+      >
+    | null
+    | undefined,
+  visibleTurnItems?: ReadonlyArray<{ readonly item: ThreadStructureTurnItem }>,
+): ContextWindowBreakdown | null {
+  return deriveThreadContextWindowState(projection, visibleTurnItems).breakdown;
 }
 
 /**
@@ -118,6 +358,7 @@ function compactionSnapshot(
   const usedPercentage =
     maxTokens !== null && maxTokens > 0 ? Math.min(100, (usedTokens / maxTokens) * 100) : null;
   return {
+    source: "compaction",
     usedTokens,
     totalProcessedTokens: asFiniteNumber(item.beforeTokenCount),
     maxTokens,
@@ -182,6 +423,7 @@ export function deriveLatestContextWindowSnapshot(
       maxTokens !== null ? Math.max(0, Math.round(maxTokens - usedTokens)) : null;
     const remainingPercentage = usedPercentage !== null ? Math.max(0, 100 - usedPercentage) : null;
     return {
+      source: "turn-usage",
       usedTokens,
       totalProcessedTokens: null,
       maxTokens,
@@ -217,6 +459,7 @@ export function deriveLatestContextWindowSnapshot(
     const usedPercentage =
       maxTokens !== null && maxTokens > 0 ? Math.min(100, (usedTokens / maxTokens) * 100) : null;
     return {
+      source: "turn-usage",
       usedTokens,
       totalProcessedTokens: asFiniteNumber(providerUsage.totalProcessedTokens),
       maxTokens,

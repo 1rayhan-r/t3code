@@ -1,8 +1,13 @@
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import {
+  deriveContextWindowBreakdown,
+  deriveLatestContextWindowSnapshot,
+} from "@t3tools/client-runtime/state/context-window";
+import {
   AuthSourceControlWriteScope,
   EnvironmentId,
   ProjectId,
+  ProviderThreadId,
   ThreadId,
   type AuthSessionState,
   type ScopedThreadRef,
@@ -10,6 +15,7 @@ import {
   type ThreadPullRequestLink,
   type VcsRef,
 } from "@t3tools/contracts";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -177,11 +183,16 @@ vi.mock(import("~/state/vcs"), async (importOriginal) => {
 
 import { render } from "../../../test/render";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
+import {
+  __resetClientSettingsPersistenceForTests,
+  __setClientSettingsForTests,
+} from "../../hooks/useSettings";
 import { useRightPanelStore } from "../../rightPanelStore";
 import { PopoverCreateHandle } from "../ui/popover";
 import { ChatCanvasContext } from "./ChatCanvasContext";
 import { resolveChatCanvasLayout } from "./chatCanvasLayout";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
+import type { ThreadDetailsUsageInput } from "./ThreadDetailsUsage";
 
 const threadRef: ScopedThreadRef = {
   environmentId: EnvironmentId.make("environment"),
@@ -247,6 +258,7 @@ function setup(input: {
     anchor: { current: anchor },
     handle: PopoverCreateHandle(),
     [Symbol.dispose]: () => {
+      __resetClientSettingsPersistenceForTests();
       if (input.draftId) useComposerDraftStore.getState().clearDraftThread(input.draftId);
       anchor.remove();
     },
@@ -263,6 +275,7 @@ const machines = (["This Mac", "Server"] as const).map((label, index) => ({
 
 function Panel({
   fixture,
+  threadId = threadRef.threadId,
   draftId,
   draftEnvMode,
   worktreePath,
@@ -271,8 +284,10 @@ function Panel({
   forceNewWorktree = false,
   onMachines = false,
   withScripts = false,
+  usage = {} as never,
 }: {
   fixture: ReturnType<typeof setup>;
+  threadId?: ThreadId;
   draftId?: DraftId;
   /** Renders an unsent draft in this mode instead of a started thread. */
   draftEnvMode?: "local" | "worktree";
@@ -282,6 +297,7 @@ function Panel({
   forceNewWorktree?: boolean;
   onMachines?: boolean;
   withScripts?: boolean;
+  usage?: ThreadDetailsUsageInput;
 }) {
   const noop = () => {};
   const scriptResult = async () => ({ ok: true }) as never;
@@ -302,10 +318,10 @@ function Panel({
         anchor={fixture.anchor}
         handle={fixture.handle}
         environmentId={threadRef.environmentId}
-        threadId={threadRef.threadId}
+        threadId={threadId}
         projectId={ProjectId.make("project")}
         {...(draftId ? { draftId } : {})}
-        composerDraftTarget={draftId ?? threadRef}
+        composerDraftTarget={draftId ?? { environmentId: threadRef.environmentId, threadId }}
         worktreePath={
           worktreePath !== undefined
             ? worktreePath
@@ -338,7 +354,7 @@ function Panel({
         onAddProjectScript={scriptResult}
         onUpdateProjectScript={scriptResult}
         onDeleteProjectScript={scriptResult}
-        usage={{} as never}
+        usage={usage}
         taskList={null}
       />
     </ChatCanvasContext>
@@ -440,4 +456,84 @@ it("lists a linked issue when the project root is not a repository", async () =>
   await expect
     .element(page.getByRole("link", { name: "Issue PROJ-7: Linked from a plain folder" }))
     .toBeInTheDocument();
+});
+
+it("folds cached input under Input tokens and closes the context popover on thread switch", async () => {
+  using fixture = setup({
+    workspaceRoot: "/work/repo",
+    folder: "/work/repo",
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    threadDetailsItems: { context: true },
+  });
+  const updatedAt = "2026-10-30T14:25:00.000Z";
+  const providerThreadId = ProviderThreadId.make("provider-thread-1");
+  const snapshot = deriveLatestContextWindowSnapshot([], {
+    usedTokens: 52_000,
+    maxTokens: 200_000,
+    inputTokens: 50_000,
+    cachedInputTokens: 40_000,
+    outputTokens: 2_000,
+    reasoningOutputTokens: 500,
+    updatedAt,
+  })!;
+  const breakdown = deriveContextWindowBreakdown(
+    snapshot,
+    [
+      {
+        providerThreadId,
+        tokenUsage: {
+          usedTokens: 52_000,
+          maxTokens: 200_000,
+          inputTokens: 50_000,
+          cachedInputTokens: 40_000,
+          outputTokens: 2_000,
+          reasoningOutputTokens: 500,
+          updatedAt,
+        },
+        turnTokenUsage: {
+          usageStatus: "complete",
+          usageScope: "main_agent",
+          hasSubagents: false,
+          inputTokens: 240_000,
+          cachedInputTokens: 180_000,
+          cacheCreationTokens: 35_000,
+          outputTokens: 9_000,
+          reasoningTokens: 1_500,
+        },
+      },
+    ],
+    { id: providerThreadId },
+  );
+  const usage: ThreadDetailsUsageInput = {
+    providerInstanceId: null,
+    model: null,
+    providers: [],
+    sources: [],
+    contextWindow: snapshot,
+    contextBreakdown: breakdown,
+  };
+
+  await using screen = await render(<Panel fixture={fixture} usage={usage} />);
+
+  const trigger = page.getByRole("button", { name: /^Context:/ });
+  await expect.element(trigger).toBeVisible();
+  await trigger.click();
+
+  await expect.element(page.getByText("50,000 (25%)", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("incl. 40,000 cached", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("2,000 (1%)", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("incl. 500 reasoning", { exact: true })).toBeVisible();
+  await expect.element(page.getByText("148,000 (74%)", { exact: true })).toBeVisible();
+  await expect
+    .element(page.getByText("incl. 180,000 cached, 35,000 cache write", { exact: true }))
+    .toBeVisible();
+  await expect.element(page.getByText("Cached input", { exact: true })).not.toBeInTheDocument();
+  await expect.element(page.getByText("Cache write", { exact: true })).not.toBeInTheDocument();
+
+  await screen.rerender(
+    <Panel fixture={fixture} threadId={ThreadId.make("thread-2")} usage={usage} />,
+  );
+  await expect.element(page.getByText("50,000 (25%)", { exact: true })).not.toBeInTheDocument();
 });

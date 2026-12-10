@@ -1,5 +1,11 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { rankModelPickerSearch } from "@t3tools/client-runtime/model-search";
+import {
+  contextWindowSharePercent,
+  deriveThreadContextWindowBreakdown,
+  formatContextWindowInputCacheDetail,
+  type ContextWindowBreakdown,
+} from "@t3tools/client-runtime/state/context-window";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { resolveUnstartedThreadModelSelection } from "@t3tools/client-runtime/state/unstarted-thread-model";
 import {
@@ -19,6 +25,7 @@ import {
   resolveModelFavoriteSlug,
   resolveModelPreferences,
 } from "@t3tools/shared/serverSettings";
+import { formatTokens } from "@t3tools/shared/usageFormat";
 import { T3UIKit } from "app-t3uikit";
 import { Atom } from "effect/reactivity";
 import { msg } from "gt-i18n";
@@ -38,13 +45,15 @@ import {
   List,
   type ListRenderers,
   renderRoot,
+  ScrollView,
+  ScrollViewContent,
   Text,
   useRootContext,
   View,
   ViewController,
 } from "nitro-ui-renderer";
 
-import { m as mNow, useMessages } from "../../i18n/messages.ts";
+import { m as mNow, useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import { useViewControllerSize } from "../../navigation/createSheetStackNavigator.tsx";
 import { appAtomRegistry } from "../../state/registry.ts";
 import {
@@ -57,6 +66,7 @@ import {
   type ComposerSettings,
   composerSettingsAtom,
   environmentProjects,
+  environmentThreadDetails,
   environmentThreadShells,
   selectThreadModel,
   setComposerRuntimeMode,
@@ -111,6 +121,7 @@ const targetAtom = Atom.make<PickerTarget | null>(null).pipe(Atom.keepAlive);
 const queryAtom = Atom.make("").pipe(Atom.keepAlive);
 /** The providers whose older models "Show more" has revealed, until the sheet opens again. */
 const expandedLegacyAtom = Atom.make<ReadonlySet<string>>(new Set<string>()).pipe(Atom.keepAlive);
+const contextExpandedAtom = Atom.make(false).pipe(Atom.keepAlive);
 const railAtom = Atom.make<Rail | null>(null).pipe(Atom.keepAlive);
 /**
  * A model picked in the sheet but not yet applied, with any options changed on it: the checkmark
@@ -154,6 +165,7 @@ export function useThreadPicks(ref: ThreadRef | null) {
   const options = buildModelOptions(config, selection, projectId);
   const current = findModelOption(config, options, selection);
   return {
+    hasShell: shell !== null,
     config,
     projectId,
     options,
@@ -166,6 +178,7 @@ export function useThreadPicks(ref: ThreadRef | null) {
   };
 }
 const NO_SHELL = Atom.make(null);
+const NO_QUIET_THREAD = Atom.make(null);
 const NO_PROJECT = Atom.make(null);
 const NO_SETTINGS = Atom.make<ComposerSettings>({});
 
@@ -231,6 +244,7 @@ type PickerActions = {
   readonly toggleFavorite: (option: ModelOption) => void;
   readonly setOption: (id: string, value: string | boolean) => void;
   readonly setRuntimeMode: (mode: RuntimeMode) => void;
+  readonly toggleContextBreakdown: () => void;
 };
 
 /** The mounted sheet's actions, for its native checkmark. */
@@ -243,6 +257,8 @@ type OptionsState = {
   readonly runtimeModes: ReadonlyArray<{ readonly mode: RuntimeMode; readonly label: string }>;
   readonly currentModelLabel: string | null;
   readonly showModelSubtitle: boolean;
+  readonly contextBreakdown: ContextWindowBreakdown | null;
+  readonly contextExpanded: boolean;
 };
 
 const ActionsContext = createContext<React.RefObject<PickerActions> | null>(null);
@@ -503,7 +519,284 @@ function OptionToggleRow(props: {
   );
 }
 
-function OptionsCardView(props: { readonly state: OptionsState; readonly bottomInset: number }) {
+function ContextBreakdownRow(props: {
+  readonly label: string;
+  readonly tokens: number;
+  readonly percent: number | null;
+  readonly detail?: string | null;
+  readonly locale: string;
+}) {
+  const theme = useTheme();
+  const m = useMessages();
+  const formattedTokens = props.tokens.toLocaleString(props.locale);
+  return (
+    <View layout={{ gap: 2, paddingTop: 3, paddingBottom: 3 }}>
+      <View
+        layout={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+        }}
+      >
+        <Text fontSize={12} color={theme.muted} numberOfLines={1} layout={{ flexShrink: 1 }}>
+          {props.label}
+        </Text>
+        <Text fontSize={12} fontWeight="medium" color={theme.foreground} numberOfLines={1}>
+          {props.percent !== null
+            ? m(msg`${{ tokens: formattedTokens }} (${{ percent: props.percent }}%)`)
+            : formattedTokens}
+        </Text>
+      </View>
+      {props.detail ? (
+        <Text fontSize={11} color={theme.muted} textAlign="end">
+          {props.detail}
+        </Text>
+      ) : null}
+    </View>
+  );
+}
+
+function ContextWindowCardView(props: {
+  readonly breakdown: ContextWindowBreakdown;
+  readonly expanded: boolean;
+  readonly hairline: string;
+  readonly maxDetailsHeight?: number | undefined;
+}) {
+  const { breakdown, expanded, hairline } = props;
+  const theme = useTheme();
+  const m = useMessages();
+  const formattingLocale = useFormattingLocale();
+  const actions = useContext(ActionsContext);
+  const maxTokens = breakdown.maxTokens;
+  const usedPercent =
+    breakdown.usedPercentage !== null ? Math.round(breakdown.usedPercentage) : null;
+  const usedLabel = formatTokens(breakdown.usedTokens, formattingLocale);
+  const summaryValue =
+    maxTokens !== null ? `${usedLabel} / ${formatTokens(maxTokens, formattingLocale)}` : usedLabel;
+  const barColor =
+    breakdown.severity === "danger"
+      ? theme.danger
+      : breakdown.severity === "warning"
+        ? theme.warningForeground
+        : theme.foreground;
+  const barFill = usedPercent !== null && usedPercent > 0 ? Math.max(usedPercent, 3) : 0;
+  const hasSnapshotCounters =
+    breakdown.inputTokens !== null ||
+    breakdown.cachedInputTokens !== null ||
+    breakdown.outputTokens !== null ||
+    breakdown.remainingTokens !== null;
+  const latestTurnTotals = breakdown.latestTurnTotals;
+
+  const summaryHeader = (
+    <View layout={{ gap: 8, paddingLeft: 16, paddingRight: 14, paddingTop: 12, paddingBottom: 12 }}>
+      <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <Text fontSize={14} fontWeight="medium" color={theme.foreground} numberOfLines={1}>
+          {usedPercent !== null
+            ? m(msg`Context (${{ used: usedPercent }}%)`)
+            : m(msg({ context: "context window row label" })`Context`)}
+        </Text>
+        <View layout={{ flexGrow: 1 }} />
+        <Text fontSize={14} color={theme.muted} numberOfLines={1}>
+          {summaryValue}
+        </Text>
+        {breakdown.hasDetails ? (
+          <Icon
+            name={expanded ? "chevron.up" : "chevron.down"}
+            size={12}
+            color={theme.iconSubtle}
+          />
+        ) : null}
+      </View>
+      {usedPercent !== null ? (
+        <View
+          layout={{ height: 4, flexDirection: "row", overflow: "hidden" }}
+          style={{ background: theme.subtle, cornerRadius: 2 }}
+        >
+          {barFill > 0 ? (
+            <View layout={{ flex: barFill }} style={{ background: barColor, cornerRadius: 2 }} />
+          ) : null}
+          <View layout={{ flex: 100 - barFill }} />
+        </View>
+      ) : null}
+    </View>
+  );
+
+  const detailsBody = (
+    <View layout={{ paddingLeft: 16, paddingRight: 14, paddingTop: 8, paddingBottom: 8 }}>
+      {hasSnapshotCounters ? (
+        <View>
+          {breakdown.inputTokens !== null ? (
+            <ContextBreakdownRow
+              label={m(msg("Input tokens"))}
+              tokens={breakdown.inputTokens}
+              percent={contextWindowSharePercent(breakdown.inputTokens, maxTokens)}
+              detail={formatContextWindowInputCacheDetail(
+                {
+                  cachedInputTokens: breakdown.cachedInputTokens,
+                  locale: formattingLocale,
+                },
+                m,
+              )}
+              locale={formattingLocale}
+            />
+          ) : breakdown.cachedInputTokens !== null ? (
+            <ContextBreakdownRow
+              label={m(msg("Cached input"))}
+              tokens={breakdown.cachedInputTokens}
+              percent={contextWindowSharePercent(breakdown.cachedInputTokens, maxTokens)}
+              locale={formattingLocale}
+            />
+          ) : null}
+          {breakdown.outputTokens !== null ? (
+            <ContextBreakdownRow
+              label={m(msg("Output tokens"))}
+              tokens={breakdown.outputTokens}
+              percent={contextWindowSharePercent(breakdown.outputTokens, maxTokens)}
+              detail={
+                breakdown.reasoningOutputTokens !== null && breakdown.reasoningOutputTokens > 0
+                  ? m(
+                      msg`incl. ${{ tokens: breakdown.reasoningOutputTokens.toLocaleString(formattingLocale) }} reasoning`,
+                    )
+                  : null
+              }
+              locale={formattingLocale}
+            />
+          ) : null}
+          {breakdown.remainingTokens !== null ? (
+            <ContextBreakdownRow
+              label={m(msg({ context: "context window remaining tokens row label" })`Remaining`)}
+              tokens={breakdown.remainingTokens}
+              percent={contextWindowSharePercent(breakdown.remainingTokens, maxTokens)}
+              locale={formattingLocale}
+            />
+          ) : null}
+        </View>
+      ) : null}
+      {latestTurnTotals !== null ? (
+        <View>
+          {hasSnapshotCounters ? (
+            <View
+              layout={{ height: 1, marginTop: 6, marginBottom: 6 }}
+              style={{ background: hairline }}
+            />
+          ) : null}
+          <Text fontSize={11} fontWeight="medium" color={theme.muted} layout={{ paddingBottom: 2 }}>
+            {m(msg("Latest turn total"))}
+          </Text>
+          {latestTurnTotals.inputTokens !== null ? (
+            <ContextBreakdownRow
+              label={m(msg("Input tokens"))}
+              tokens={latestTurnTotals.inputTokens}
+              percent={null}
+              detail={formatContextWindowInputCacheDetail(
+                {
+                  cachedInputTokens: latestTurnTotals.cachedInputTokens,
+                  cacheWriteTokens: latestTurnTotals.cacheWriteTokens,
+                  locale: formattingLocale,
+                },
+                m,
+              )}
+              locale={formattingLocale}
+            />
+          ) : (
+            <>
+              {latestTurnTotals.cachedInputTokens !== null ? (
+                <ContextBreakdownRow
+                  label={m(msg("Cached input"))}
+                  tokens={latestTurnTotals.cachedInputTokens}
+                  percent={null}
+                  locale={formattingLocale}
+                />
+              ) : null}
+              {latestTurnTotals.cacheWriteTokens !== null ? (
+                <ContextBreakdownRow
+                  label={m(msg("Cache write"))}
+                  tokens={latestTurnTotals.cacheWriteTokens}
+                  percent={null}
+                  locale={formattingLocale}
+                />
+              ) : null}
+            </>
+          )}
+          {latestTurnTotals.outputTokens !== null ? (
+            <ContextBreakdownRow
+              label={m(msg("Output tokens"))}
+              tokens={latestTurnTotals.outputTokens}
+              percent={null}
+              detail={
+                latestTurnTotals.reasoningTokens !== null && latestTurnTotals.reasoningTokens > 0
+                  ? m(
+                      msg`incl. ${{ tokens: latestTurnTotals.reasoningTokens.toLocaleString(formattingLocale) }} reasoning`,
+                    )
+                  : null
+              }
+              locale={formattingLocale}
+            />
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+
+  return (
+    <View layout={{ gap: 6, paddingTop: 10 }}>
+      <View layout={{ flexDirection: "row", alignItems: "center", paddingLeft: 6 }}>
+        <Text fontSize={13} fontWeight="semibold" color={theme.secondary}>
+          {m(msg("Context window"))}
+        </Text>
+      </View>
+      <View
+        layout={{ overflow: "hidden" }}
+        style={{
+          background: theme.groupedCard,
+          cornerRadius: 16,
+          cornerCurve: "continuous",
+        }}
+      >
+        {breakdown.hasDetails ? (
+          <Pressable onPress={() => actions?.current.toggleContextBreakdown()}>
+            {summaryHeader}
+          </Pressable>
+        ) : (
+          summaryHeader
+        )}
+        {expanded && breakdown.hasDetails ? (
+          <>
+            <View layout={{ height: 1 }} style={{ background: hairline }} />
+            {props.maxDetailsHeight === undefined ? (
+              detailsBody
+            ) : (
+              <ScrollView layout={{ flex: undefined, maxHeight: props.maxDetailsHeight }}>
+                <ScrollViewContent layout={{ flexDirection: "column" }}>
+                  {detailsBody}
+                </ScrollViewContent>
+              </ScrollView>
+            )}
+          </>
+        ) : null}
+        {breakdown.autoCompactThreshold !== null && breakdown.autoCompactThreshold > 0 ? (
+          <>
+            <View layout={{ height: 1 }} style={{ background: hairline }} />
+            <View layout={{ paddingLeft: 16, paddingRight: 14, paddingTop: 8, paddingBottom: 8 }}>
+              <Text fontSize={11} color={theme.muted}>
+                {m(
+                  msg`Auto-compacts near ${{ tokens: formatTokens(breakdown.autoCompactThreshold, formattingLocale) }} tokens`,
+                )}
+              </Text>
+            </View>
+          </>
+        ) : null}
+      </View>
+    </View>
+  );
+}
+
+function OptionsCardView(props: {
+  readonly state: OptionsState;
+  readonly bottomInset: number;
+  readonly pinnedMaxDetailsHeight?: number | undefined;
+}) {
   const theme = useTheme();
   const m = useMessages();
   const actions = useContext(ActionsContext);
@@ -614,6 +907,14 @@ function OptionsCardView(props: { readonly state: OptionsState; readonly bottomI
           </Fragment>
         ))}
       </View>
+      {state.contextBreakdown !== null ? (
+        <ContextWindowCardView
+          breakdown={state.contextBreakdown}
+          expanded={state.contextExpanded}
+          hairline={hairline}
+          maxDetailsHeight={props.pinnedMaxDetailsHeight}
+        />
+      ) : null}
     </View>
   );
 }
@@ -649,10 +950,17 @@ function ModelPickerContent() {
   const target = useAtomValue(targetAtom);
   const query = useAtomValue(queryAtom);
   const expandedLegacy = useAtomValue(expandedLegacyAtom);
+  const contextExpanded = useAtomValue(contextExpandedAtom);
   const railChoice = useAtomValue(railAtom);
   const threadTarget = isDraftTarget(target) ? null : target;
   const draftTarget = isDraftTarget(target) ? target : null;
   const threadPicks = useThreadPicks(threadTarget);
+  const thread = useAtomValue(
+    threadTarget && threadPicks.hasShell
+      ? environmentThreadDetails.quietThreadAtom(threadTarget)
+      : NO_QUIET_THREAD,
+  );
+  const contextBreakdown = deriveThreadContextWindowBreakdown(thread?.projection);
   const draftConfig = useAtomValue(
     serverEnvironment.configValueAtom(draftTarget?.environmentId ?? null),
   );
@@ -745,6 +1053,7 @@ function ModelPickerContent() {
     toggleFavorite: () => {},
     setOption: () => {},
     setRuntimeMode: () => {},
+    toggleContextBreakdown: () => {},
   });
   useLayoutEffect(() => {
     sheetActions = actionsRef;
@@ -819,6 +1128,9 @@ function ModelPickerContent() {
         }
         setComposerRuntimeMode(target, mode);
       },
+      toggleContextBreakdown: () => {
+        appAtomRegistry.set(contextExpandedAtom, !appAtomRegistry.get(contextExpandedAtom));
+      },
     };
   });
 
@@ -862,6 +1174,26 @@ function ModelPickerContent() {
   const showProviderOnRow = searching || rail === "favorites";
   const currentInVisibleRail =
     current !== null && visible.some((option) => option.key === current.key);
+  const contextSignature =
+    contextBreakdown === null
+      ? ""
+      : [
+          contextExpanded ? "1" : "0",
+          contextBreakdown.usedTokens,
+          contextBreakdown.maxTokens ?? "",
+          contextBreakdown.severity,
+          contextBreakdown.inputTokens ?? "",
+          contextBreakdown.cachedInputTokens ?? "",
+          contextBreakdown.outputTokens ?? "",
+          contextBreakdown.reasoningOutputTokens ?? "",
+          contextBreakdown.remainingTokens ?? "",
+          contextBreakdown.autoCompactThreshold ?? "",
+          contextBreakdown.latestTurnTotals?.inputTokens ?? "",
+          contextBreakdown.latestTurnTotals?.cachedInputTokens ?? "",
+          contextBreakdown.latestTurnTotals?.cacheWriteTokens ?? "",
+          contextBreakdown.latestTurnTotals?.outputTokens ?? "",
+          contextBreakdown.latestTurnTotals?.reasoningTokens ?? "",
+        ].join(",");
   const optionsSignature = [
     current?.key ?? "",
     currentInVisibleRail ? "1" : "0",
@@ -870,9 +1202,16 @@ function ModelPickerContent() {
     descriptors
       .map((item) => `${item.id}=${String(getProviderOptionCurrentValue(item, selection) ?? "")}`)
       .join("|"),
+    contextSignature,
   ].join("\0");
-  const pinsOptions =
-    !searching && sheetSize.height - insets.top - insets.bottom >= PINNED_OPTIONS_MIN_HEIGHT;
+  const availableHeight = sheetSize.height - insets.top - insets.bottom;
+  const minPinnedHeight =
+    contextBreakdown !== null ? PINNED_OPTIONS_MIN_HEIGHT + 180 : PINNED_OPTIONS_MIN_HEIGHT;
+  const pinsOptions = !searching && availableHeight >= minPinnedHeight;
+  const pinnedMaxDetailsHeight = Math.max(
+    88,
+    Math.min(200, Math.floor((availableHeight - 360) * 0.5)),
+  );
 
   const optionsState: OptionsState = {
     descriptors,
@@ -881,6 +1220,8 @@ function ModelPickerContent() {
     runtimeModes,
     currentModelLabel: current?.shortName ?? selection?.model ?? null,
     showModelSubtitle: !currentInVisibleRail,
+    contextBreakdown,
+    contextExpanded,
   };
 
   const railItems = [
@@ -1055,7 +1396,11 @@ function ModelPickerContent() {
               ) : null}
             </View>
             {pinsOptions ? (
-              <OptionsCardView state={optionsState} bottomInset={insets.bottom} />
+              <OptionsCardView
+                state={optionsState}
+                bottomInset={insets.bottom}
+                pinnedMaxDetailsHeight={pinnedMaxDetailsHeight}
+              />
             ) : null}
           </View>
           {insets.top > 0 ? (
@@ -1096,15 +1441,18 @@ function ModelPickerContent() {
 let native: T3UIKit | undefined;
 const uikit = () => (native ??= new T3UIKit());
 let sheet: ViewController | undefined;
+let presentationToken = 0;
 
 const confirmModelSheet = () => sheetActions?.current.confirm();
 
 function presentModelSheet(target: PickerTarget): void {
+  const token = ++presentationToken;
   appAtomRegistry.set(targetAtom, target);
   appAtomRegistry.set(queryAtom, "");
   appAtomRegistry.set(railAtom, null);
   appAtomRegistry.set(expandedLegacyAtom, new Set<string>());
   appAtomRegistry.set(pendingAtom, null);
+  appAtomRegistry.set(contextExpandedAtom, false);
   appAtomRegistry.set(searchInBarAtom, readIOSChromePosture() === "duo-folded");
   if (sheet === undefined) {
     sheet = new ViewController();
@@ -1120,7 +1468,12 @@ function presentModelSheet(target: PickerTarget): void {
     mNow(msg("Model")),
     mNow(msg("Find a model")),
     (text) => appAtomRegistry.set(queryAtom, text),
-    () => appAtomRegistry.set(queryAtom, ""),
+    () => {
+      if (presentationToken !== token) return;
+      appAtomRegistry.set(queryAtom, "");
+      appAtomRegistry.set(targetAtom, null);
+      appAtomRegistry.set(contextExpandedAtom, false);
+    },
     confirmModelSheet,
   );
 }

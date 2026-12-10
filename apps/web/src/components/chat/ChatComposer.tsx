@@ -4338,6 +4338,18 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       },
     },
   );
+  const stopShortcutLabel = backgroundThread
+    ? null
+    : shortcutLabelForCommand(keybindings, "thread.stop", {
+        context: {
+          terminalFocus: false,
+          previewFocus: false,
+          editableFocus: false,
+          composerFocus: false,
+          composerEmpty: true,
+          turnRunning: true,
+        },
+      });
   const composerForm = (
     <form
       ref={composerFormRef}
@@ -4818,6 +4830,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     followUpBehavior={followUpBehavior}
                     canSteer={canSteer}
                     alternateShortcutLabel={alternateSendShortcutLabel}
+                    stopShortcutLabel={stopShortcutLabel}
                     voiceInputActive={voiceInputActive}
                     isSendBusy={isSendBusy}
                     isSendHeld={composerSendHeld}

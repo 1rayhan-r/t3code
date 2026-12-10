@@ -1,7 +1,14 @@
 import {
+  contextWindowSharePercent,
+  deriveThreadContextWindowBreakdown,
+  formatContextWindowInputCacheDetail,
+  type ContextWindowBreakdown,
+} from "@t3tools/client-runtime/state/context-window";
+import {
   getPromptControlledTraits,
   getTraitSelectChange,
 } from "@t3tools/client-runtime/model-traits";
+import { formatTokens } from "@t3tools/shared/usageFormat";
 import { T, useGT, useLocale, useMessages, plural, part } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import { createV5StackNavigator as createNativeStackNavigator } from "../../native/createV5StackNavigator";
@@ -129,6 +136,7 @@ import {
   visibleCatalogModels,
 } from "./thread-settings-sheet-state";
 import { formatProviderUpdateRequiredNotice } from "@t3tools/client-runtime/providerUpdateRequiredModels";
+import { useFormattingLocale } from "../../i18n/formattingLocale";
 import type { MessageResolver } from "../../i18n/messages";
 
 const PRIMARY_PROVIDER_DRIVERS: ReadonlySet<string> = new Set([
@@ -309,6 +317,7 @@ type ThreadSettingsSessionProps = {
   readonly onUpdateOptionSelections: (selections: ReadonlyArray<ProviderOptionSelection>) => void;
   readonly runtimeMode: RuntimeMode;
   readonly onUpdateRuntimeMode: (mode: RuntimeMode) => void;
+  readonly contextBreakdown?: ContextWindowBreakdown | null;
 };
 
 /** The composer draft the sheet edits: the thread's own, or a queued message being edited. */
@@ -332,6 +341,7 @@ type ThreadSettingsSessionValue = {
   readonly runtimeMode: RuntimeMode;
   readonly runtimeModeChoices: ReadonlyArray<RuntimeModeChoice>;
   readonly onUpdateRuntimeMode: (mode: RuntimeMode) => void;
+  readonly contextBreakdown: ContextWindowBreakdown | null;
   readonly displayedDescriptors: ReadonlyArray<ProviderOptionDescriptor>;
   readonly promptTraits: ReturnType<typeof getPromptControlledTraits>;
   readonly displayedModelSelection: ModelSelection | null;
@@ -687,6 +697,7 @@ function ThreadSettingsSessionProvider(
     runtimeMode: compatibleRuntimeMode,
     runtimeModeChoices,
     onUpdateRuntimeMode: props.onUpdateRuntimeMode,
+    contextBreakdown: props.contextBreakdown ?? null,
     displayedDescriptors,
     promptTraits,
     displayedModelSelection: pendingModel?.selection ?? props.selectedModel,
@@ -1066,6 +1077,237 @@ function buildThreadSettingsCatalogItems(
   ];
 }
 
+function ContextBreakdownLine(props: {
+  readonly label: string;
+  readonly tokens: number;
+  readonly percent: number | null;
+  readonly detail?: string | null;
+  readonly locale: string;
+}) {
+  const gt = useGT();
+  return (
+    <View className="gap-0.5 py-1">
+      <View className="flex-row items-baseline justify-between gap-2">
+        <Text className="text-xs text-foreground-muted">{props.label}</Text>
+        <Text className="font-t3-medium text-xs tabular-nums text-foreground">
+          {props.percent !== null
+            ? gt`${{ tokens: props.tokens.toLocaleString(props.locale) }} (${{ percent: props.percent }}%)`
+            : props.tokens.toLocaleString(props.locale)}
+        </Text>
+      </View>
+      {props.detail ? (
+        <Text className="text-right text-2xs text-foreground-muted">{props.detail}</Text>
+      ) : null}
+    </View>
+  );
+}
+
+function ThreadSettingsContextSection({
+  breakdown,
+}: {
+  readonly breakdown: ContextWindowBreakdown;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const formattingLocale = useFormattingLocale();
+  const [expanded, setExpanded] = useState(false);
+  const maxTokens = breakdown.maxTokens;
+  const usedPercent =
+    breakdown.usedPercentage !== null ? Math.round(breakdown.usedPercentage) : null;
+  const usedLabel = formatTokens(breakdown.usedTokens, formattingLocale);
+  const summaryValue =
+    maxTokens !== null ? `${usedLabel} / ${formatTokens(maxTokens, formattingLocale)}` : usedLabel;
+  const barColorClass =
+    breakdown.severity === "danger"
+      ? "bg-danger-foreground"
+      : breakdown.severity === "warning"
+        ? "bg-warning-foreground"
+        : "bg-foreground";
+  const hasSnapshotCounters =
+    breakdown.inputTokens !== null ||
+    breakdown.cachedInputTokens !== null ||
+    breakdown.outputTokens !== null ||
+    breakdown.remainingTokens !== null;
+  const latestTurnTotals = breakdown.latestTurnTotals;
+
+  const summaryHeader = (
+    <View className="gap-2 px-4 py-3">
+      <View className="flex-row items-center gap-2">
+        <Text className="text-sm font-t3-medium text-foreground">
+          {usedPercent !== null
+            ? gt`Context (${{ used: usedPercent }}%)`
+            : gt({ context: "context window row label" })`Context`}
+        </Text>
+        <View className="flex-1" />
+        <Text className="text-sm tabular-nums text-foreground-muted">{summaryValue}</Text>
+        {breakdown.hasDetails ? (
+          <SymbolView
+            name={expanded ? "chevron.up" : "chevron.down"}
+            size={12}
+            tintColorClassName="accent-icon-subtle"
+            type="monochrome"
+          />
+        ) : null}
+      </View>
+      {usedPercent !== null ? (
+        <View className="h-1 overflow-hidden rounded-full bg-subtle">
+          <View
+            className={cn("h-full rounded-full", barColorClass)}
+            style={{ width: `${Math.max(usedPercent, usedPercent > 0 ? 3 : 0)}%` }}
+          />
+        </View>
+      ) : null}
+    </View>
+  );
+
+  return (
+    <>
+      <Text className="px-5 pb-2 pt-7 text-sm font-t3-medium text-foreground-muted">
+        <T>Context window</T>
+      </Text>
+      <View className="mx-4 overflow-hidden rounded-2xl bg-grouped-card">
+        {breakdown.hasDetails ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityState={{ expanded }}
+            accessibilityLabel={
+              usedPercent !== null
+                ? gt`Context window: ${{ used: usedPercent }}% used`
+                : gt`Context window: ${{ usedTokens: usedLabel }} tokens used`
+            }
+            onPress={() => {
+              void Haptics.selectionAsync();
+              setExpanded((value) => !value);
+            }}
+            className="active:bg-subtle"
+          >
+            {summaryHeader}
+          </Pressable>
+        ) : (
+          summaryHeader
+        )}
+        {expanded && breakdown.hasDetails ? (
+          <View className="border-t border-border-subtle px-4 py-2.5">
+            {hasSnapshotCounters ? (
+              <View>
+                {breakdown.inputTokens !== null ? (
+                  <ContextBreakdownLine
+                    label={gt`Input tokens`}
+                    tokens={breakdown.inputTokens}
+                    percent={contextWindowSharePercent(breakdown.inputTokens, maxTokens)}
+                    detail={formatContextWindowInputCacheDetail(
+                      {
+                        cachedInputTokens: breakdown.cachedInputTokens,
+                        locale: formattingLocale,
+                      },
+                      m,
+                    )}
+                    locale={formattingLocale}
+                  />
+                ) : breakdown.cachedInputTokens !== null ? (
+                  <ContextBreakdownLine
+                    label={gt`Cached input`}
+                    tokens={breakdown.cachedInputTokens}
+                    percent={contextWindowSharePercent(breakdown.cachedInputTokens, maxTokens)}
+                    locale={formattingLocale}
+                  />
+                ) : null}
+                {breakdown.outputTokens !== null ? (
+                  <ContextBreakdownLine
+                    label={gt`Output tokens`}
+                    tokens={breakdown.outputTokens}
+                    percent={contextWindowSharePercent(breakdown.outputTokens, maxTokens)}
+                    detail={
+                      breakdown.reasoningOutputTokens !== null &&
+                      breakdown.reasoningOutputTokens > 0
+                        ? gt`incl. ${{ tokens: breakdown.reasoningOutputTokens.toLocaleString(formattingLocale) }} reasoning`
+                        : null
+                    }
+                    locale={formattingLocale}
+                  />
+                ) : null}
+                {breakdown.remainingTokens !== null ? (
+                  <ContextBreakdownLine
+                    label={gt({ context: "context window remaining tokens row label" })`Remaining`}
+                    tokens={breakdown.remainingTokens}
+                    percent={contextWindowSharePercent(breakdown.remainingTokens, maxTokens)}
+                    locale={formattingLocale}
+                  />
+                ) : null}
+              </View>
+            ) : null}
+            {latestTurnTotals !== null ? (
+              <View
+                className={cn(hasSnapshotCounters && "mt-1.5 border-t border-border-subtle pt-1.5")}
+              >
+                <Text className="pb-0.5 text-2xs font-t3-medium text-foreground-muted">
+                  {gt`Latest turn total`}
+                </Text>
+                {latestTurnTotals.inputTokens !== null ? (
+                  <ContextBreakdownLine
+                    label={gt`Input tokens`}
+                    tokens={latestTurnTotals.inputTokens}
+                    percent={null}
+                    detail={formatContextWindowInputCacheDetail(
+                      {
+                        cachedInputTokens: latestTurnTotals.cachedInputTokens,
+                        cacheWriteTokens: latestTurnTotals.cacheWriteTokens,
+                        locale: formattingLocale,
+                      },
+                      m,
+                    )}
+                    locale={formattingLocale}
+                  />
+                ) : (
+                  <>
+                    {latestTurnTotals.cachedInputTokens !== null ? (
+                      <ContextBreakdownLine
+                        label={gt`Cached input`}
+                        tokens={latestTurnTotals.cachedInputTokens}
+                        percent={null}
+                        locale={formattingLocale}
+                      />
+                    ) : null}
+                    {latestTurnTotals.cacheWriteTokens !== null ? (
+                      <ContextBreakdownLine
+                        label={gt`Cache write`}
+                        tokens={latestTurnTotals.cacheWriteTokens}
+                        percent={null}
+                        locale={formattingLocale}
+                      />
+                    ) : null}
+                  </>
+                )}
+                {latestTurnTotals.outputTokens !== null ? (
+                  <ContextBreakdownLine
+                    label={gt`Output tokens`}
+                    tokens={latestTurnTotals.outputTokens}
+                    percent={null}
+                    detail={
+                      latestTurnTotals.reasoningTokens !== null &&
+                      latestTurnTotals.reasoningTokens > 0
+                        ? gt`incl. ${{ tokens: latestTurnTotals.reasoningTokens.toLocaleString(formattingLocale) }} reasoning`
+                        : null
+                    }
+                    locale={formattingLocale}
+                  />
+                ) : null}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+        {breakdown.autoCompactThreshold !== null && breakdown.autoCompactThreshold > 0 ? (
+          <View className="border-t border-border-subtle px-4 py-2">
+            <Text className="text-2xs text-foreground-muted">
+              {gt`Auto-compacts near ${{ tokens: formatTokens(breakdown.autoCompactThreshold, formattingLocale) }} tokens`}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+    </>
+  );
+}
+
 function ThreadSettingsOptionsItem(props: {
   readonly animationsReady: boolean;
   readonly bottomInset: number;
@@ -1149,6 +1391,10 @@ function ThreadSettingsOptionsItem(props: {
           />
         </Animated.View>
       </Animated.View>
+
+      {session.contextBreakdown ? (
+        <ThreadSettingsContextSection breakdown={session.contextBreakdown} />
+      ) : null}
 
       <Text className="px-5 pb-2 pt-7 text-sm font-t3-medium text-foreground-muted">
         {gt({ context: "section heading for the model catalog" })`Catalog`}
@@ -1644,6 +1890,7 @@ export function ExistingThreadSettingsRouteScreen({
     ) ?? null;
   const updateModelSelection = (selection: ModelSelection) =>
     selectThreadModel(route.params, selection);
+  const contextBreakdown = deriveThreadContextWindowBreakdown(structure?.projection);
 
   return (
     <ThreadSettingsPickerScreen
@@ -1678,6 +1925,7 @@ export function ExistingThreadSettingsRouteScreen({
       }}
       runtimeMode={threadDraftSettings.runtimeMode ?? selectedThread.runtimeMode}
       onUpdateRuntimeMode={(runtimeMode) => updateComposerDraftSettings(threadKey, { runtimeMode })}
+      contextBreakdown={contextBreakdown}
       onClose={() => navigation.goBack()}
     />
   );

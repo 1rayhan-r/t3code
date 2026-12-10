@@ -17,18 +17,26 @@ import {
 } from "@t3tools/shared/usageLimits";
 import { formatDuration, limitsNotice } from "@t3tools/shared/usageLimitsCopy";
 import { Link } from "@tanstack/react-router";
-import { msg, useGT, useLocale, useMessages } from "gt-react";
+import { msg, useGT, useMessages } from "gt-react";
+import { ChevronDownIcon } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
 
 import { useClientSettings, usePrimarySettings } from "../../hooks/useSettings";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useEnvironmentScope } from "../../state/session";
-import type { ContextWindowSnapshot } from "@t3tools/client-runtime/state/context-window";
+import {
+  contextWindowSharePercent,
+  deriveContextWindowBreakdown,
+  formatContextWindowInputCacheDetail,
+  type ContextWindowBreakdown,
+  type ContextWindowSnapshot,
+} from "@t3tools/client-runtime/state/context-window";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
 import { formatContextWindowTokens } from "../../lib/contextWindow";
 import { cn } from "../../lib/utils";
 import { formatUpcomingTimestamp } from "../../timestampFormat";
 import { Button } from "../ui/button";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { UsageAccessDialog } from "../usage/UsageAccessDialog";
 import { formatContextWindowCompactionMessage } from "./compaction.logic";
@@ -52,6 +60,7 @@ export interface ThreadDetailsUsageInput {
   readonly providers: readonly ServerProvider[];
   readonly sources: UsageLimitSourceSnapshots;
   readonly contextWindow: ContextWindowSnapshot | null;
+  readonly contextBreakdown?: ContextWindowBreakdown | null;
 }
 
 export type UsageTone = "error" | "warning" | null;
@@ -182,22 +191,213 @@ function UsageAccessRow({
 }
 
 /** The thread's context window. The bar fills as context is used; the tick marks auto-compaction. */
-export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowSnapshot }) {
-  const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
+export function ThreadDetailsContext({
+  usage,
+  breakdown = null,
+}: {
+  readonly usage: ContextWindowSnapshot;
+  readonly breakdown?: ContextWindowBreakdown | null;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const formattingLocale = useFormattingLocale();
+  const resolvedBreakdown = breakdown ?? deriveContextWindowBreakdown(usage, []);
+  const maxTokens = resolvedBreakdown.maxTokens;
   const used =
-    maxTokens !== null && usage.usedPercentage !== null
-      ? Math.round(Math.max(0, Math.min(100, usage.usedPercentage)))
-      : null;
-  const threshold = usage.autoCompactThreshold ?? null;
+    resolvedBreakdown.usedPercentage !== null ? Math.round(resolvedBreakdown.usedPercentage) : null;
+  const tone: UsageTone =
+    resolvedBreakdown.severity === "danger"
+      ? "error"
+      : resolvedBreakdown.severity === "warning"
+        ? "warning"
+        : null;
+  const threshold = resolvedBreakdown.autoCompactThreshold;
   const tick =
     maxTokens !== null && threshold !== null && threshold > 0 && threshold < maxTokens
       ? (threshold / maxTokens) * 100
       : null;
-  const gt = useGT();
-  const m = useMessages();
-  const locale = useLocale();
-  const formattingLocale = useFormattingLocale();
-  const usedTokens = formatContextWindowTokens(usage.usedTokens, formattingLocale);
+  const usedTokens = formatContextWindowTokens(resolvedBreakdown.usedTokens, formattingLocale);
+  const value =
+    maxTokens !== null
+      ? `${usedTokens} / ${formatContextWindowTokens(maxTokens, formattingLocale)}`
+      : usedTokens;
+  const ariaValue = used !== null ? gt`${{ used }}% used` : gt`${{ usedTokens }} tokens used`;
+  const hasSnapshotCounters =
+    resolvedBreakdown.inputTokens !== null ||
+    resolvedBreakdown.cachedInputTokens !== null ||
+    resolvedBreakdown.outputTokens !== null ||
+    resolvedBreakdown.remainingTokens !== null;
+  const latestTurnTotals = resolvedBreakdown.latestTurnTotals;
+
+  const tooltipContent = (
+    <>
+      <span className="text-foreground">
+        {used !== null
+          ? gt`Context: ${{ used }}% used`
+          : gt`Context: ${{ usedTokens }} tokens used`}
+      </span>
+      {maxTokens !== null ? (
+        <span className="text-muted-foreground">
+          {gt`${{ used: resolvedBreakdown.usedTokens.toLocaleString(formattingLocale) }} of ${{ max: maxTokens.toLocaleString(formattingLocale) }} tokens`}
+        </span>
+      ) : null}
+      {threshold !== null && threshold > 0 ? (
+        <span className="text-muted-foreground">
+          {formatContextWindowCompactionMessage(threshold, m)}
+        </span>
+      ) : null}
+    </>
+  );
+
+  const popoverContent = resolvedBreakdown.hasDetails ? (
+    <div className="flex flex-col gap-2 text-xs">
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="font-medium text-foreground">
+          {used !== null
+            ? gt`Context: ${{ used }}% used`
+            : gt`Context: ${{ usedTokens }} tokens used`}
+        </span>
+        {maxTokens !== null ? (
+          <span className="text-muted-foreground tabular-nums">
+            {gt`${{ used: resolvedBreakdown.usedTokens.toLocaleString(formattingLocale) }} / ${{ max: maxTokens.toLocaleString(formattingLocale) }}`}
+          </span>
+        ) : null}
+      </div>
+      {used !== null ? (
+        <div className="relative h-1 rounded-full bg-muted-foreground/25">
+          {used > 0 ? (
+            <span
+              className={cn(
+                "absolute inset-y-0 left-0 rounded-full",
+                tone === "error"
+                  ? "bg-error"
+                  : tone === "warning"
+                    ? "bg-warning"
+                    : "bg-foreground/75",
+              )}
+              style={{ width: `max(${used}%, 6px)` }}
+            />
+          ) : null}
+          {tick !== null ? (
+            <span
+              aria-hidden
+              className="absolute -top-0.5 h-2 w-px -translate-x-1/2 bg-foreground/75"
+              style={{ left: `clamp(0.5px, ${tick}%, calc(100% - 0.5px))` }}
+            />
+          ) : null}
+        </div>
+      ) : null}
+      {hasSnapshotCounters ? (
+        <div className="flex flex-col gap-1 border-t border-border/60 pt-1.5">
+          {resolvedBreakdown.inputTokens !== null ? (
+            <ContextBreakdownRow
+              label={gt`Input tokens`}
+              tokens={resolvedBreakdown.inputTokens}
+              percent={contextWindowSharePercent(resolvedBreakdown.inputTokens, maxTokens)}
+              detail={formatContextWindowInputCacheDetail(
+                {
+                  cachedInputTokens: resolvedBreakdown.cachedInputTokens,
+                  locale: formattingLocale,
+                },
+                m,
+              )}
+              locale={formattingLocale}
+            />
+          ) : resolvedBreakdown.cachedInputTokens !== null ? (
+            <ContextBreakdownRow
+              label={gt`Cached input`}
+              tokens={resolvedBreakdown.cachedInputTokens}
+              percent={contextWindowSharePercent(resolvedBreakdown.cachedInputTokens, maxTokens)}
+              locale={formattingLocale}
+            />
+          ) : null}
+          {resolvedBreakdown.outputTokens !== null ? (
+            <ContextBreakdownRow
+              label={gt`Output tokens`}
+              tokens={resolvedBreakdown.outputTokens}
+              percent={contextWindowSharePercent(resolvedBreakdown.outputTokens, maxTokens)}
+              detail={
+                resolvedBreakdown.reasoningOutputTokens !== null &&
+                resolvedBreakdown.reasoningOutputTokens > 0
+                  ? gt`incl. ${{ tokens: resolvedBreakdown.reasoningOutputTokens.toLocaleString(formattingLocale) }} reasoning`
+                  : null
+              }
+              locale={formattingLocale}
+            />
+          ) : null}
+          {resolvedBreakdown.remainingTokens !== null ? (
+            <ContextBreakdownRow
+              label={gt({ context: "context window remaining tokens row label" })`Remaining`}
+              tokens={resolvedBreakdown.remainingTokens}
+              percent={contextWindowSharePercent(resolvedBreakdown.remainingTokens, maxTokens)}
+              locale={formattingLocale}
+            />
+          ) : null}
+        </div>
+      ) : null}
+      {latestTurnTotals !== null ? (
+        <div className="flex flex-col gap-1 border-t border-border/60 pt-1.5">
+          <span className="text-2xs font-medium text-muted-foreground">
+            {gt`Latest turn total`}
+          </span>
+          {latestTurnTotals.inputTokens !== null ? (
+            <ContextBreakdownRow
+              label={gt`Input tokens`}
+              tokens={latestTurnTotals.inputTokens}
+              percent={null}
+              detail={formatContextWindowInputCacheDetail(
+                {
+                  cachedInputTokens: latestTurnTotals.cachedInputTokens,
+                  cacheWriteTokens: latestTurnTotals.cacheWriteTokens,
+                  locale: formattingLocale,
+                },
+                m,
+              )}
+              locale={formattingLocale}
+            />
+          ) : (
+            <>
+              {latestTurnTotals.cachedInputTokens !== null ? (
+                <ContextBreakdownRow
+                  label={gt`Cached input`}
+                  tokens={latestTurnTotals.cachedInputTokens}
+                  percent={null}
+                  locale={formattingLocale}
+                />
+              ) : null}
+              {latestTurnTotals.cacheWriteTokens !== null ? (
+                <ContextBreakdownRow
+                  label={gt`Cache write`}
+                  tokens={latestTurnTotals.cacheWriteTokens}
+                  percent={null}
+                  locale={formattingLocale}
+                />
+              ) : null}
+            </>
+          )}
+          {latestTurnTotals.outputTokens !== null ? (
+            <ContextBreakdownRow
+              label={gt`Output tokens`}
+              tokens={latestTurnTotals.outputTokens}
+              percent={null}
+              detail={
+                latestTurnTotals.reasoningTokens !== null && latestTurnTotals.reasoningTokens > 0
+                  ? gt`incl. ${{ tokens: latestTurnTotals.reasoningTokens.toLocaleString(formattingLocale) }} reasoning`
+                  : null
+              }
+              locale={formattingLocale}
+            />
+          ) : null}
+        </div>
+      ) : null}
+      {threshold !== null && threshold > 0 ? (
+        <span className="border-t border-border/60 pt-1.5 text-muted-foreground">
+          {formatContextWindowCompactionMessage(threshold, m)}
+        </span>
+      ) : null}
+    </div>
+  ) : undefined;
+
   return (
     <ThreadDetailsSection
       headingId="thread-details-context-heading"
@@ -209,37 +409,45 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
         <UsageRow
           label={gt({ context: "context window row label" })`Context`}
           fill={used}
-          tone={used === null ? null : used >= 90 ? "error" : used >= 80 ? "warning" : null}
+          tone={tone}
           tick={tick}
           muted
-          value={
-            maxTokens !== null
-              ? `${usedTokens} / ${formatContextWindowTokens(maxTokens, formattingLocale)}`
-              : usedTokens
-          }
-          ariaValue={used !== null ? gt`${{ used }}% used` : gt`${{ usedTokens }} tokens used`}
-          tooltip={
-            <>
-              <span className="text-foreground">
-                {used !== null
-                  ? gt`Context: ${{ used }}% used`
-                  : gt`Context: ${{ usedTokens }} tokens used`}
-              </span>
-              {maxTokens !== null ? (
-                <span className="text-muted-foreground">
-                  {gt`${{ used: usage.usedTokens.toLocaleString(locale) }} of ${{ max: maxTokens.toLocaleString(locale) }} tokens`}
-                </span>
-              ) : null}
-              {threshold !== null && threshold > 0 ? (
-                <span className="text-muted-foreground">
-                  {formatContextWindowCompactionMessage(threshold, m)}
-                </span>
-              ) : null}
-            </>
-          }
+          value={value}
+          ariaValue={ariaValue}
+          tooltip={tooltipContent}
+          popover={popoverContent}
         />
       </div>
     </ThreadDetailsSection>
+  );
+}
+
+function ContextBreakdownRow({
+  label,
+  tokens,
+  percent,
+  detail = null,
+  locale,
+}: {
+  readonly label: string;
+  readonly tokens: number;
+  readonly percent: number | null;
+  readonly detail?: string | null;
+  readonly locale: string | undefined;
+}) {
+  const gt = useGT();
+  return (
+    <div className="flex flex-col gap-0.5">
+      <div className="flex items-baseline justify-between gap-2">
+        <span className="text-muted-foreground">{label}</span>
+        <span className="font-medium text-foreground/90 tabular-nums">
+          {percent !== null
+            ? gt`${{ tokens: tokens.toLocaleString(locale) }} (${{ percent }}%)`
+            : tokens.toLocaleString(locale)}
+        </span>
+      </div>
+      {detail ? <span className="text-end text-2xs text-muted-foreground">{detail}</span> : null}
+    </div>
   );
 }
 
@@ -362,19 +570,7 @@ function PoolRow({ window, now }: { readonly window: LimitPoolWindow; readonly n
   );
 }
 
-/** One label, hairline, and value row; the whole row opens the details tooltip. With `opensUsage` it links to the usage page. */
-export function UsageRow({
-  label,
-  fill,
-  tone,
-  tick = null,
-  value,
-  ariaValue = value,
-  description = [],
-  tooltip,
-  muted = false,
-  opensUsage = false,
-}: {
+interface UsageRowProps {
   readonly label: string;
   /** Bar fill from 0 to 100. Null hides the bar. */
   readonly fill: number | null;
@@ -386,26 +582,75 @@ export function UsageRow({
   /** Tooltip details a screen reader announces after the row's name. */
   readonly description?: readonly string[];
   readonly tooltip: ReactNode;
+  readonly popover?: ReactNode;
   readonly muted?: boolean;
   readonly opensUsage?: boolean;
+}
+
+/** One label, hairline, and value row; the whole row opens the details tooltip. With `opensUsage` it links to the usage page, or with `popover` it opens details on click. */
+export function UsageRow({ popover, ...props }: UsageRowProps) {
+  if (popover !== undefined) {
+    return <UsageRowWithPopover {...props} popover={popover} />;
+  }
+  return <UsageRowTrigger {...props} hasPopover={false} isPopoverOpen={false} />;
+}
+
+function UsageRowWithPopover({
+  popover,
+  ...props
+}: Omit<UsageRowProps, "popover"> & { readonly popover: ReactNode }) {
+  const [popoverOpen, setPopoverOpen] = useState(false);
+  return (
+    <Popover open={popoverOpen} onOpenChange={setPopoverOpen}>
+      <UsageRowTrigger {...props} hasPopover isPopoverOpen={popoverOpen} />
+      <PopoverPopup side="left" sideOffset={16} width="sm" padding="compact">
+        {popover}
+      </PopoverPopup>
+    </Popover>
+  );
+}
+
+function UsageRowTrigger({
+  label,
+  fill,
+  tone,
+  tick = null,
+  value,
+  ariaValue = value,
+  description = [],
+  tooltip,
+  muted = false,
+  opensUsage = false,
+  hasPopover,
+  isPopoverOpen,
+}: Omit<UsageRowProps, "popover"> & {
+  readonly hasPopover: boolean;
+  readonly isPopoverOpen: boolean;
 }) {
   const gt = useGT();
   const descriptionId = useId();
+  const interactive = opensUsage || hasPopover;
   const rowProps = {
     "aria-label": gt`${{ label }}: ${{ value: ariaValue }}`,
     "aria-describedby": description.length > 0 ? descriptionId : undefined,
     className: cn(
-      "col-span-3 grid h-6 grid-cols-subgrid items-center rounded-lg px-2.5 outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
-      opensUsage
+      "col-span-3 grid h-6 grid-cols-subgrid items-center rounded-lg px-2.5 text-start outline-none hover:bg-black/[0.035] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-popup-open:bg-black/[0.035] dark:hover:bg-white/[0.08] dark:data-popup-open:bg-white/[0.08]",
+      interactive
         ? "group cursor-pointer active:bg-black/[0.06] dark:active:bg-white/[0.12]"
         : "cursor-default",
     ),
   };
   return (
-    <Tooltip>
+    <Tooltip disabled={isPopoverOpen}>
       <TooltipTrigger
         render={
-          opensUsage ? <Link to="/usage" {...rowProps} /> : <div tabIndex={0} {...rowProps} />
+          hasPopover ? (
+            <PopoverTrigger render={<button type="button" {...rowProps} />} />
+          ) : opensUsage ? (
+            <Link to="/usage" {...rowProps} />
+          ) : (
+            <div tabIndex={0} {...rowProps} />
+          )
         }
       >
         <span className="max-w-28 truncate text-muted-foreground group-hover:text-foreground">
@@ -440,7 +685,7 @@ export function UsageRow({
         <span
           className={cn(
             // Text-only rows span the bar column so they never widen the shared value column.
-            "text-end font-medium whitespace-nowrap tabular-nums",
+            "inline-flex items-center justify-end gap-1 text-end font-medium whitespace-nowrap tabular-nums",
             fill === null && "col-span-2",
             tone === "error"
               ? "text-error-foreground"
@@ -451,7 +696,16 @@ export function UsageRow({
                   : "text-foreground/80",
           )}
         >
-          {value}
+          <span>{value}</span>
+          {hasPopover ? (
+            <ChevronDownIcon
+              aria-hidden="true"
+              className={cn(
+                "size-3 shrink-0 text-muted-foreground/70 transition-transform duration-150 motion-reduce:transition-none group-hover:text-foreground/80",
+                isPopoverOpen && "rotate-180",
+              )}
+            />
+          ) : null}
         </span>
         {description.length > 0 ? (
           <span id={descriptionId} hidden>

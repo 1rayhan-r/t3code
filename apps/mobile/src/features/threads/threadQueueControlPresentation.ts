@@ -71,3 +71,26 @@ export function buildCancelQueuedRunCommand(input: {
     },
   };
 }
+
+export function buildReorderQueuedRunCommand(input: {
+  readonly environmentId: EnvironmentId;
+  readonly runId: RunId;
+  readonly beforeRunId: RunId | null;
+  readonly threadId: ThreadId;
+}): {
+  readonly environmentId: EnvironmentId;
+  readonly input: {
+    readonly runId: RunId;
+    readonly beforeRunId: RunId | null;
+    readonly threadId: ThreadId;
+  };
+} {
+  return {
+    environmentId: input.environmentId,
+    input: {
+      runId: input.runId,
+      beforeRunId: input.beforeRunId,
+      threadId: input.threadId,
+    },
+  };
+}

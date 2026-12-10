@@ -1,10 +1,16 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import { RunId, type OrchestrationV2ThreadProjection } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 
 import {
   canForkProjectedAssistantItem,
+  createQueueMutationStore,
   deriveThreadQueueWorkflowState,
+  isQueueMutationBusy,
+  queueMutationFailure,
   resolveLatestMergeBackRun,
+  resolveQueuedRunReorderTarget,
   threadCanSteer,
   threadSupportsProviderHandoff,
 } from "./threadWorkflows.ts";
@@ -482,4 +488,109 @@ describe("thread workflows", () => {
       expect(resolveLatestMergeBackRun(projection)).toBeNull();
     },
   );
+
+  it("resolves queued run reorder targets for move up and move down", () => {
+    const a = RunId.make("run-a");
+    const b = RunId.make("run-b");
+    const c = RunId.make("run-c");
+    const ids = [a, b, c];
+
+    expect(resolveQueuedRunReorderTarget(ids, a, "up")).toBeUndefined();
+    expect(resolveQueuedRunReorderTarget(ids, b, "up")).toBe(a);
+    expect(resolveQueuedRunReorderTarget(ids, c, "up")).toBe(b);
+    expect(resolveQueuedRunReorderTarget(ids, a, "down")).toBe(c);
+    expect(resolveQueuedRunReorderTarget(ids, b, "down")).toBeNull();
+    expect(resolveQueuedRunReorderTarget(ids, c, "down")).toBeUndefined();
+    expect(resolveQueuedRunReorderTarget(ids, RunId.make("missing"), "up")).toBeUndefined();
+  });
+
+  it("enforces single-flight queue mutations and drops stale completions after reset", async () => {
+    const store = createQueueMutationStore();
+    const firstRunId = RunId.make("run-1");
+    const secondRunId = RunId.make("run-2");
+    let resolveFirst!: (value: AsyncResult.Success<void, never>) => void;
+    let resolveSecond!: (value: AsyncResult.Success<void, never>) => void;
+
+    const firstPromise = store.run(
+      { action: "reorder", runId: firstRunId },
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+      String,
+    );
+    expect(isQueueMutationBusy(store.getSnapshot())).toBe(true);
+
+    // Concurrent mutation is rejected while attempt 1 is in flight.
+    const blocked = await store.run(
+      { action: "send", runId: secondRunId },
+      async () => AsyncResult.success(undefined),
+      String,
+    );
+    expect(blocked).toEqual({ status: "busy" });
+
+    // Resetting (e.g. thread switch or unmount) frees the store and starts attempt 2.
+    store.reset();
+    expect(isQueueMutationBusy(store.getSnapshot())).toBe(false);
+
+    const secondPromise = store.run(
+      { action: "remove", runId: secondRunId },
+      () =>
+        new Promise((resolve) => {
+          resolveSecond = resolve;
+        }),
+      String,
+    );
+    expect(isQueueMutationBusy(store.getSnapshot())).toBe(true);
+
+    // Stale completion of attempt 1 must not clear attempt 2.
+    resolveFirst(AsyncResult.success(undefined));
+    expect(await firstPromise).toEqual({ status: "stale" });
+    expect(isQueueMutationBusy(store.getSnapshot())).toBe(true);
+
+    resolveSecond(AsyncResult.success(undefined));
+    expect(await secondPromise).toEqual({ status: "succeeded" });
+    expect(isQueueMutationBusy(store.getSnapshot())).toBe(false);
+  });
+
+  it("tracks failure state, clears it on retry, and treats interrupts and null results cleanly", async () => {
+    const store = createQueueMutationStore();
+    const runId = RunId.make("run-1");
+
+    const failed = await store.run(
+      { action: "remove", runId },
+      async () => AsyncResult.failure(Cause.fail(new Error("boom"))),
+      (error) => (error instanceof Error ? error.message : String(error)),
+    );
+    expect(failed).toEqual({ status: "failed", reason: "boom" });
+    expect(queueMutationFailure(store.getSnapshot())).toMatchObject({
+      phase: "failed",
+      target: { action: "remove", runId },
+      reason: "boom",
+    });
+
+    // Interrupted command clears prior failure without recording a new one.
+    const interrupted = await store.run(
+      { action: "send", runId },
+      async () => AsyncResult.failure(Cause.interrupt(1)),
+      String,
+    );
+    expect(interrupted).toEqual({ status: "cancelled" });
+    expect(queueMutationFailure(store.getSnapshot())).toBeNull();
+
+    // Null/undefined or rejected execute never leaves the store stuck in mutating.
+    expect(await store.run({ action: "send", runId }, async () => undefined, String)).toEqual({
+      status: "cancelled",
+    });
+    expect(
+      await store.run(
+        { action: "resume-queue" },
+        async () => {
+          throw new Error("rejected");
+        },
+        (error) => (error instanceof Error ? error.message : String(error)),
+      ),
+    ).toEqual({ status: "failed", reason: "rejected" });
+    expect(isQueueMutationBusy(store.getSnapshot())).toBe(false);
+  });
 });
