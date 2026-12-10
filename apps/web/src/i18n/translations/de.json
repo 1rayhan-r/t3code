@@ -18245,6 +18245,7 @@
   "7fd508716da071e1": "Inaktive Threads komprimieren",
   "914a766c2fee9866": "Im Hintergrund komprimieren",
   "875789d528be06b4": "Beta: Codex bereitet die Komprimierung vor, während der Turn weiterarbeitet, und setzt sie dann ohne Pause ein. Benötigt die Remote-Komprimierung von Codex, die es mit OpenAI-Anmeldung und API-Schlüsseln gibt.",
+  "144089cb78c12eef": "Beta: Claude komprimiert eine Kopie der Sitzung, während der Turn weiterarbeitet, und wechselt zwischen zwei Turns zu ihr, ohne die Arbeit seitdem zu verlieren. Benötigt „Automatisch komprimieren nach“.",
   "5c23fb5b38762b09": "GCP-Projekt",
   "fddda8ab066bb6b8": "GCP-Standort",
   "ec1c7c1a84bb3b28": "ACP-Quelle",

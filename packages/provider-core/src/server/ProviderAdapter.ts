@@ -707,6 +707,19 @@ export interface ProviderAdapterV2ForkThreadInput {
   readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;
 }
 
+/** A native compaction run on a copy of a session while the session kept working. */
+export interface ProviderAdapterV2PreparedCompaction {
+  /** The native session holding the compacted copy. */
+  readonly nativeThreadId: string;
+  /** The native session it was copied from. */
+  readonly sourceNativeThreadId: string;
+  /** The last completed native item of the source the copy holds; what follows it is the tail. */
+  readonly cutPoint: string;
+  readonly modelSelection: ModelSelection;
+  /** The copy's context size right after compaction, before the tail, when the provider reports it. */
+  readonly afterTokenCount?: number;
+}
+
 export interface ProviderAdapterV2EventSubscription {
   readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;
   readonly close: Effect.Effect<void>;
@@ -868,6 +881,28 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly compactThread?: (
     input: ProviderAdapterV2TurnInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  /**
+   * Copies the native session at its latest completed point and runs the provider's own
+   * compaction on the copy, without touching the live session or its turn. Absent when the
+   * instance has it off, or the provider compacts in the background by itself.
+   */
+  readonly prepareCompaction?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly modelSelection: ModelSelection;
+  }) => Effect.Effect<ProviderAdapterV2PreparedCompaction, ProviderAdapterV2Error>;
+  /**
+   * Called only while no turn runs on the provider thread. Adds what the source session gained
+   * after the cut to the copy and returns the same provider thread on the copy, or null when the
+   * source moved on (its cut is gone, or work would be lost) and the caller compacts as before.
+   */
+  readonly applyPreparedCompaction?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly prepared: ProviderAdapterV2PreparedCompaction;
+  }) => Effect.Effect<OrchestrationV2ProviderThread | null, ProviderAdapterV2Error>;
+  /** Best effort removal of a copy that will not be applied. */
+  readonly discardPreparedCompaction?: (
+    prepared: ProviderAdapterV2PreparedCompaction,
+  ) => Effect.Effect<void>;
   readonly steerTurn: (
     input: ProviderAdapterV2SteerInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;

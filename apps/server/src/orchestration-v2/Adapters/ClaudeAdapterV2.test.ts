@@ -132,6 +132,9 @@ const DEFAULT_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({});
 const AUTO_COMPACT_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({
   autoCompactWindow: "300000",
 });
+const BACKGROUND_COMPACTION_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({
+  backgroundCompaction: true,
+});
 const ALIAS_CUSTOM_MODEL_CLAUDE_SETTINGS = Schema.decodeSync(ClaudeSettings)({
   customModels: ["haiku", "sonnet"],
 });
@@ -2961,6 +2964,355 @@ describe("ClaudeAdapterV2 native fork", () => {
         ),
       ),
     ),
+  );
+});
+
+describe("ClaudeAdapterV2 background compaction", () => {
+  it.effect(
+    "compacts a fork mid-turn, then moves the thread to it with the work done after the cut",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const attachmentsDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-claude-bg-compaction-attachments-",
+        });
+        const configDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "t3-claude-bg-compaction-",
+        });
+        const sourceSessionId = "22222222-2222-4222-8222-222222222222";
+        const projectDir = NodePath.join(configDir, "projects", "-workspace");
+        yield* fileSystem.makeDirectory(projectDir, { recursive: true });
+        const sourcePath = NodePath.join(projectDir, `${sourceSessionId}.jsonl`);
+        const uuid = (index: number) =>
+          `bbbbbbbb-0000-4000-8000-${String(index).padStart(12, "0")}`;
+        const entry = (
+          index: number,
+          type: "user" | "assistant",
+          content: unknown,
+          stopReason?: string,
+        ) =>
+          JSON.stringify({
+            type,
+            uuid: uuid(index),
+            parentUuid: index === 1 ? null : uuid(index - 1),
+            sessionId: sourceSessionId,
+            cwd: "/workspace",
+            isSidechain: false,
+            timestamp: "2026-12-10T00:00:00.000Z",
+            message:
+              type === "user"
+                ? { role: "user", content }
+                : { role: "assistant", content, stop_reason: stopReason ?? null },
+          });
+        const toolUse = (id: string) => [{ type: "tool_use", id, name: "Bash", input: {} }];
+        const toolResult = (id: string, text: string) => [
+          { type: "tool_result", tool_use_id: id, content: text },
+        ];
+        const beforeCut = [
+          entry(1, "user", "Run the steps"),
+          entry(2, "assistant", toolUse("tool-1"), "tool_use"),
+          entry(3, "user", toolResult("tool-1", "step one done")),
+          // In flight when the copy is cut.
+          entry(4, "assistant", toolUse("tool-2"), "tool_use"),
+        ];
+        const afterCut = [
+          entry(5, "user", toolResult("tool-2", "TAIL-FACT")),
+          entry(6, "assistant", [{ type: "text", text: "done" }], "end_turn"),
+        ];
+        yield* fileSystem.writeFileString(sourcePath, `${beforeCut.join("\n")}\n`);
+
+        const realRunner = yield* ClaudeAdapterV2.ClaudeAgentSdkQueryRunner.pipe(
+          Effect.provide(
+            ClaudeAdapterV2.layerQueryRunner.pipe(
+              Layer.provide(PortScanner.layerTest),
+              Layer.provide(
+                Layer.succeed(ProviderEventLoggers.ProviderEventLoggers, {
+                  native: undefined,
+                  canonical: undefined,
+                }),
+              ),
+            ),
+          ),
+        );
+        const liveMessages = yield* Queue.unbounded<SDKMessage>();
+        const openedQueries: Array<ClaudeAdapterV2.ClaudeAgentSdkQueryOpenInput> = [];
+        const compactionPrompts: Array<SDKUserMessage> = [];
+        const querySession = (
+          messages: Stream.Stream<SDKMessage>,
+          offer: (message: SDKUserMessage) => Effect.Effect<void> = () => Effect.void,
+          close: Effect.Effect<void> = Effect.void,
+        ): ClaudeAdapterV2.ClaudeAgentSdkQuerySession => ({
+          messages,
+          offer,
+          setModel: () => Effect.void,
+          applyFlagSettings: () => Effect.void,
+          setPermissionMode: () => Effect.void,
+          renameSession: () => Effect.void,
+          backgroundTasks: () => Effect.succeed(false),
+          mcpServerStatus: Effect.succeed([]),
+          readMcpResource: () => Effect.die("unexpected MCP resource read"),
+          callMcpTool: () => Effect.die("unexpected MCP tool call"),
+          mcpAuthenticate: () => Effect.die("unexpected MCP sign-in"),
+          mcpSubmitOAuthCallbackUrl: () => Effect.die("unexpected MCP sign-in"),
+          reconnectMcpServer: () => Effect.die("unexpected MCP reconnect"),
+          listPermissionRules: Effect.succeed([]),
+          stopTask: () => Effect.void,
+          interrupt: Effect.void,
+          close,
+        });
+        const frame = (value: unknown) => value as SDKMessage;
+        const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+          instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+          settings: BACKGROUND_COMPACTION_CLAUDE_SETTINGS,
+          environment: { CLAUDE_CONFIG_DIR: configDir },
+          attachmentsDir,
+          fileSystem,
+          path: yield* Path.Path,
+          random: yield* SecureRandom.SecureRandom,
+          idAllocator,
+          queryRunner: {
+            allocateSessionId: Effect.succeed(sourceSessionId),
+            open: (input) =>
+              Effect.gen(function* () {
+                openedQueries.push(input);
+                const copyId = input.options.resume;
+                if (copyId === undefined)
+                  return querySession(
+                    Stream.fromQueue(liveMessages),
+                    undefined,
+                    Queue.shutdown(liveMessages),
+                  );
+                // Stands in for Claude's /compact on the copy: a boundary and a summary.
+                const copyPath = NodePath.join(projectDir, `${copyId}.jsonl`);
+                const copied = (yield* fileSystem.readFileString(copyPath)).trim().split("\n");
+                const head = JSON.parse(copied.at(-1)!).uuid;
+                yield* fileSystem.writeFileString(
+                  copyPath,
+                  `${[
+                    {
+                      type: "system",
+                      subtype: "compact_boundary",
+                      uuid: uuid(100),
+                      parentUuid: null,
+                      logicalParentUuid: head,
+                      sessionId: copyId,
+                    },
+                    {
+                      type: "user",
+                      uuid: uuid(101),
+                      parentUuid: uuid(100),
+                      isCompactSummary: true,
+                      sessionId: copyId,
+                      message: { role: "user", content: "Summary: step one done." },
+                    },
+                    { type: "last-prompt", leafUuid: uuid(101), sessionId: copyId },
+                  ]
+                    .map((line) => JSON.stringify(line))
+                    .join("\n")}\n`,
+                  { flag: "a" },
+                );
+                return querySession(
+                  Stream.make(
+                    frame({
+                      type: "system",
+                      subtype: "compact_boundary",
+                      compact_metadata: {
+                        trigger: "manual",
+                        pre_tokens: 50_000,
+                        post_tokens: 8_000,
+                      },
+                      uuid: uuid(100),
+                      session_id: copyId,
+                    }),
+                    frame({
+                      type: "result",
+                      subtype: "success",
+                      is_error: false,
+                      result: "",
+                      uuid: uuid(102),
+                      session_id: copyId,
+                    }),
+                  ),
+                  (message) =>
+                    Effect.sync(() => {
+                      compactionPrompts.push(message);
+                    }),
+                );
+              }).pipe(Effect.orDie),
+            forkSession: realRunner.forkSession,
+            subagentLaunchToolUseId: () => Effect.succeed(null),
+            subagentModel: () => Effect.succeed(null),
+            assertComplete: Effect.void,
+          },
+        });
+        const threadId = ThreadId.make("thread-claude-bg-compaction");
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("provider-session-claude-bg-compaction"),
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+        });
+        const now = yield* DateTime.now;
+        yield* runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId,
+            providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-claude-bg-compaction"),
+            text: "Run the steps",
+            attachments: [],
+          }),
+        );
+
+        const prepared = yield* runtime.prepareCompaction!({
+          providerThread,
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        });
+        assert.equal(prepared.sourceNativeThreadId, sourceSessionId);
+        assert.equal(prepared.cutPoint, uuid(3));
+        assert.equal(prepared.afterTokenCount, 8_000);
+        assert.notEqual(prepared.nativeThreadId, sourceSessionId);
+        const compactionQuery = openedQueries[1];
+        assert.equal(compactionQuery?.options.resume, prepared.nativeThreadId);
+        assert.equal(compactionQuery?.options.model, openedQueries[0]?.options.model);
+        assert.isUndefined(compactionQuery?.options.canUseTool);
+        assert.deepEqual(
+          compactionPrompts.map((message) => message.message.content),
+          ["/compact"],
+        );
+        // Applying waits for the turn boundary.
+        assert.isNull(yield* runtime.applyPreparedCompaction!({ providerThread, prepared }));
+
+        yield* fileSystem.writeFileString(
+          sourcePath,
+          `${[...beforeCut, ...afterCut].join("\n")}\n`,
+        );
+        const terminal = yield* runtime.events.pipe(
+          Stream.filter((event) => event.type === "turn.terminal"),
+          Stream.runHead,
+          Effect.forkScoped,
+        );
+        yield* Queue.offer(
+          liveMessages,
+          frame({
+            type: "result",
+            subtype: "success",
+            duration_ms: 10,
+            duration_api_ms: 10,
+            is_error: false,
+            num_turns: 1,
+            result: "done",
+            stop_reason: "end_turn",
+            total_cost_usd: 0,
+            usage: {
+              input_tokens: 1,
+              output_tokens: 1,
+              cache_creation_input_tokens: 0,
+              cache_read_input_tokens: 0,
+            },
+            modelUsage: {},
+            permission_denials: [],
+            uuid: uuid(200),
+            session_id: sourceSessionId,
+            terminal_reason: "completed",
+          }),
+        );
+        yield* Fiber.join(terminal);
+
+        // A /compact the source ran itself since the cut makes the copy stale.
+        const compactedSource = JSON.stringify({
+          type: "system",
+          subtype: "compact_boundary",
+          uuid: uuid(300),
+          parentUuid: null,
+          logicalParentUuid: uuid(6),
+          sessionId: sourceSessionId,
+        });
+        yield* fileSystem.writeFileString(
+          sourcePath,
+          `${[...beforeCut, ...afterCut, compactedSource].join("\n")}\n`,
+        );
+        assert.isNull(yield* runtime.applyPreparedCompaction!({ providerThread, prepared }));
+        // So does a rewind to before the cut.
+        yield* fileSystem.writeFileString(
+          sourcePath,
+          `${[...beforeCut.slice(0, 2), entry(7, "user", "Rewound").replace(`"parentUuid":"${uuid(6)}"`, `"parentUuid":"${uuid(2)}"`)].join("\n")}\n`,
+        );
+        assert.isNull(yield* runtime.applyPreparedCompaction!({ providerThread, prepared }));
+
+        yield* fileSystem.writeFileString(
+          sourcePath,
+          `${[...beforeCut, ...afterCut].join("\n")}\n`,
+        );
+        const applied = yield* runtime.applyPreparedCompaction!({ providerThread, prepared });
+        assert.equal(applied?.id, providerThread.id);
+        assert.equal(applied?.nativeThreadRef?.nativeId, prepared.nativeThreadId);
+        const copy = (yield* fileSystem.readFileString(
+          NodePath.join(projectDir, `${prepared.nativeThreadId}.jsonl`),
+        ))
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line));
+        const tail = copy.slice(copy.findIndex((line) => line.uuid === uuid(101)) + 2);
+        assert.deepEqual(
+          tail.map((line) => line.forkedFrom?.messageUuid ?? line.type),
+          [uuid(4), uuid(5), uuid(6), "last-prompt"],
+        );
+        assert.equal(tail[0].parentUuid, uuid(101));
+        assert.equal(tail[1].parentUuid, tail[0].uuid);
+        assert.equal(tail[2].parentUuid, tail[1].uuid);
+        assert.equal(tail[3].leafUuid, tail[2].uuid);
+        assert.isTrue(
+          tail.every(
+            (line) =>
+              line.sessionId === prepared.nativeThreadId &&
+              (line.forkedFrom === undefined || line.forkedFrom.sessionId === sourceSessionId),
+          ),
+        );
+        assert.include(JSON.stringify(tail[1].message), "TAIL-FACT");
+
+        // A rewind to a turn from before the move finds that turn's copy.
+        const rolledBack = yield* runtime.rollbackThread({
+          providerThread: applied!,
+          target: {
+            type: "provider_turn",
+            checkpointId: CheckpointId.make("checkpoint-bg-compaction"),
+            appRunOrdinal: 1,
+            providerTurn: {
+              id: ProviderTurnId.make("provider-turn-bg-compaction"),
+              providerThreadId: providerThread.id,
+              nodeId: NodeId.make("node-bg-compaction"),
+              runAttemptId: RunAttemptId.make("attempt-claude-bg-compaction"),
+              nativeTurnRef: {
+                driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+                nativeId: uuid(6),
+                strength: "weak",
+              },
+              ordinal: 1,
+              status: "completed",
+              startedAt: now,
+              completedAt: now,
+            },
+          },
+          providerThreadTurns: [],
+        });
+        assert.equal(rolledBack.providerThread.nativeConversationHeadRef?.nativeId, tail[2].uuid);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 });
 

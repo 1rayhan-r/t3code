@@ -19,6 +19,7 @@ import {
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  isCompactionCommandMessage,
   isDeliveredProviderTurn,
   parseGoalCommand,
   RunId,
@@ -56,6 +57,13 @@ import {
 } from "../workspace/restoreMissingWorktree.ts";
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as EventSink from "./EventSink.ts";
+import {
+  backgroundCompactionApplyReason,
+  backgroundCompactionMatches,
+  providerThreadUsageByRun,
+  type PreparedBackgroundCompaction,
+} from "./BackgroundCompaction.ts";
+import * as BackgroundCompactionService from "./BackgroundCompactionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
@@ -402,6 +410,7 @@ export class ProviderTurnStartServiceV2 extends Context.Service<
 export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   never,
+  | BackgroundCompactionService.BackgroundCompactions
   | EventSink.EventSinkV2
   | ContextHandoffService.ContextHandoffServiceV2
   | IdAllocator.IdAllocatorV2
@@ -439,6 +448,7 @@ export const layer: Layer.Layer<
     const restoreMissingWorktree = yield* makeRestoreMissingWorktree;
     const worktreeRestore = yield* ThreadWorktreeRestore;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    const backgroundCompactions = yield* BackgroundCompactionService.BackgroundCompactions;
 
     // Build draining callbacks outside startup scope so they cannot retain full thread history.
     const makeRunControls = (input: {
@@ -690,8 +700,166 @@ export const layer: Layer.Layer<
             childrenRunning: false,
           });
         }
+        return written.committed;
       },
     );
+
+    /**
+     * Moves the provider thread onto a compaction prepared while it worked. A compaction run then
+     * ends without a provider turn; any other run starts again on the compacted session.
+     */
+    const applyPreparedCompaction = Effect.fn(
+      "orchestrationV2.providerTurnStart.applyPreparedCompaction",
+    )(function* (input: {
+      readonly compaction: PreparedBackgroundCompaction;
+      readonly applyPreparedCompaction: NonNullable<
+        ProviderAdapter.ProviderAdapterV2SessionRuntime["applyPreparedCompaction"]
+      >;
+      readonly discard: ProviderAdapter.ProviderAdapterV2SessionRuntime["discardPreparedCompaction"];
+      readonly compactionCommand: boolean;
+      readonly run: OrchestrationV2Run;
+      readonly rootNode: OrchestrationV2ExecutionNode;
+      readonly attempt: OrchestrationV2RunAttempt;
+      readonly providerThread: OrchestrationV2ProviderThread;
+      readonly projection: Pick<
+        OrchestrationV2ThreadProjection,
+        "runs" | "attempts" | "providerTurns" | "turnItems"
+      >;
+      readonly driver: OrchestrationV2ProviderThread["driver"];
+    }) {
+      const { compaction, run, rootNode, attempt, providerThread } = input;
+      const logContext = {
+        threadId: run.threadId,
+        runId: run.id,
+        providerThreadId: providerThread.id,
+      };
+      const discard = input.discard?.(compaction.prepared) ?? Effect.void;
+      const matches = backgroundCompactionMatches(compaction, { providerThread, run });
+      const reason = matches
+        ? backgroundCompactionApplyReason({
+            compaction,
+            compactionCommand: input.compactionCommand,
+            usageByRun: providerThreadUsageByRun(input.projection, providerThread.id, run.ordinal),
+          })
+        : null;
+      // Kept for a later turn only while it still fits the session and nothing asked to compact.
+      if (reason === null && matches && !input.compactionCommand) return "unused" as const;
+      if (!(yield* backgroundCompactions.take(compaction))) return "unused" as const;
+      if (reason === null) {
+        yield* discard;
+        yield* Effect.logInfo("background compaction stale, compacting as before", logContext);
+        return "unused" as const;
+      }
+      const applied = yield* input
+        .applyPreparedCompaction({ providerThread, prepared: compaction.prepared })
+        .pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("background compaction could not be applied", {
+              ...logContext,
+              cause,
+            }).pipe(Effect.as(null)),
+          ),
+        );
+      if (applied === null) {
+        yield* discard;
+        yield* Effect.logInfo("background compaction stale, compacting as before", logContext);
+        return "unused" as const;
+      }
+      const now = yield* DateTime.now;
+      // Usage measured before the switch counts what the compaction removed.
+      const switched: OrchestrationV2ProviderThread = {
+        ...applied,
+        contextUsage: null,
+        updatedAt: now,
+      };
+      const item = {
+        type: "compaction" as const,
+        title: "Context compacted",
+        driver: input.driver,
+        ...(compaction.prepared.afterTokenCount === undefined
+          ? {}
+          : { afterTokenCount: compaction.prepared.afterTokenCount }),
+      };
+      const signal = "background-compaction";
+      if (reason === "compaction_command") {
+        const committed = yield* settleRunBeforeStart({
+          run,
+          rootNode,
+          attempt,
+          turnItems: input.projection.turnItems,
+          signal,
+          status: "completed",
+          now,
+          startedAt: now,
+          providerInstanceId: run.providerInstanceId,
+          itemProviderThreadId: providerThread.id,
+          item,
+          providerThreadUpdate: { ...switched, status: "idle" },
+        });
+        if (!committed) yield* discard;
+        yield* Effect.logInfo("background compaction applied", {
+          ...logContext,
+          reason,
+          committed,
+        });
+        return "settled" as const;
+      }
+      const written = yield* eventSink.writeIfRunCurrent({
+        threadId: run.threadId,
+        runId: run.id,
+        activeAttemptId: attempt.id,
+        expectedStatus: "starting",
+        events: [
+          {
+            id: yield* idAllocator.allocate.event({ threadId: run.threadId }),
+            type: "turn-item.updated",
+            threadId: run.threadId,
+            runId: run.id,
+            nodeId: rootNode.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: {
+              id: idAllocator.derive.runSignalTurnItem({ runId: run.id, signal }),
+              threadId: run.threadId,
+              runId: run.id,
+              nodeId: rootNode.id,
+              providerThreadId: providerThread.id,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal:
+                Math.max(
+                  0,
+                  ...input.projection.turnItems
+                    .filter((candidate) => candidate.runId === run.id)
+                    .map((candidate) => candidate.ordinal),
+                ) + 1,
+              status: "completed",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              ...item,
+            },
+          },
+          {
+            id: yield* idAllocator.allocate.event({ threadId: run.threadId }),
+            type: "provider-thread.updated",
+            threadId: run.threadId,
+            driver: input.driver,
+            providerInstanceId: providerThread.providerInstanceId,
+            occurredAt: now,
+            payload: switched,
+          },
+        ],
+      });
+      if (!written.committed) yield* discard;
+      yield* Effect.logInfo("background compaction applied", {
+        ...logContext,
+        reason,
+        committed: written.committed,
+      });
+      return written.committed ? ("switched" as const) : ("stopped" as const);
+    });
 
     const start = Effect.fn("orchestrationV2.providerTurnStart.start")(function* (
       input: {
@@ -1444,6 +1612,44 @@ export const layer: Layer.Layer<
         // The restarted start captures the same baseline; never let the two write at once.
         yield* baseline;
         return CUT_TURN_SETTLED;
+      }
+      const preparedCompaction =
+        session.applyPreparedCompaction === undefined ||
+        cutTurn !== undefined ||
+        abandonedTurn !== undefined ||
+        nativeForkTransfer !== undefined ||
+        handoffs.length > 0 ||
+        sideChatHandoff !== undefined ||
+        manualResume ||
+        run.freshContext === true ||
+        run.restartContinuationOfRunId !== undefined ||
+        providerThread.status === "error" ||
+        projection.runs.some(
+          (other) =>
+            other.id !== run.id &&
+            other.providerThreadId === providerThread.id &&
+            isActiveRun(other),
+        )
+          ? undefined
+          : yield* backgroundCompactions.ready(providerThread.id);
+      if (preparedCompaction !== undefined) {
+        const applied = yield* applyPreparedCompaction({
+          compaction: preparedCompaction,
+          applyPreparedCompaction: session.applyPreparedCompaction!,
+          discard: session.discardPreparedCompaction,
+          compactionCommand: isCompactionCommandMessage(providerMessage),
+          run,
+          rootNode,
+          attempt,
+          providerThread,
+          projection,
+          driver: session.driver,
+        });
+        if (applied === "settled" || applied === "stopped") return;
+        if (applied === "switched") {
+          yield* baseline;
+          return CUT_TURN_SETTLED;
+        }
       }
       const loadFromProvider = Effect.fn("ProviderTurnStartService.loadFromProvider")(function* (
         load: Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapter.ProviderAdapterV2Error>,
@@ -3036,8 +3242,13 @@ export const layer: Layer.Layer<
             (yield* projects
               .getById(thread.projectId, { includeDeleted: true })
               .pipe(Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot)));
-          // Settling a turn a restart cut off changes what a start reads, so it starts once more.
+          // Settling a turn a restart cut off, or moving to a compacted session, changes what a
+          // start reads, so it starts again; each can happen once.
           const startSettled = start(input, captureStartingRun).pipe(
+            Effect.filterOrElse(
+              (started) => started !== CUT_TURN_SETTLED,
+              () => start(input, captureStartingRun),
+            ),
             Effect.filterOrElse(
               (started) => started !== CUT_TURN_SETTLED,
               () => start(input, captureStartingRun),

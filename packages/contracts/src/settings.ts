@@ -911,9 +911,25 @@ export const ClaudeSettings = makeProviderSettingsSchema(
         },
       }),
     ),
+    backgroundCompaction: Schema.Boolean.pipe(
+      Schema.withDecodingDefault(Effect.succeed(false)),
+      Schema.annotateKey({
+        title: "Compact in the background",
+        description:
+          "Beta: Claude compacts a copy of the session while the turn keeps working, then switches to it between turns, keeping the work done since. Needs Auto-compact after.",
+        providerSettingsForm: { control: "switch", clearWhenEmpty: "omit" },
+      }),
+    ),
   },
   {
-    order: ["binaryPath", "homePath", "autoCompactWindow", "idleCompaction", "launchArgs"],
+    order: [
+      "binaryPath",
+      "homePath",
+      "autoCompactWindow",
+      "idleCompaction",
+      "backgroundCompaction",
+      "launchArgs",
+    ],
   },
 );
 export type ClaudeSettings = typeof ClaudeSettings.Type;
