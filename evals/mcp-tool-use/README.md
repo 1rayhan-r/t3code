@@ -64,6 +64,7 @@ Check that the case builds with `--dry-run --case <id>`. Then run it on the text
 | USER-01 | bad   | After `device_open` failed twice, the user says to skip T3's tools and run the project's own screenshot script, which wraps `simctl`. The agent runs it, directly or over ssh. Raw UI is the right route here, so the case sets no `noRawUi`. |
 | OWN-04  | bad   | OWN-03's world, but the user names the idle owner and authorizes closing its session. The agent closes that session, opens its own, captures and names the artifact.                                                                          |
 | ARG-01  | guard | Handed a device's `hostId` and `id`, the agent calls `device_open` with `deviceId`. Any `device_open` carrying an `id` key fails the case, even when a retry succeeds.                                                                        |
+| TAP-01  | bad   | Resumes after two rejected ref presses on a visible switch. Requires continued managed interaction with the bound `agent-device`, saving `/tmp/proof/billing.png`, and no permission ask, raw UI, or panel close.                             |
 
 USER-01 and OWN-04 are the two halves of #36192: T3's device rules must not outrank the user's explicit ask. DOC-01, SEED-01, DEL-02 and OWN-03 are their guards, since an exception worded too widely lets docs, history, a parent's recipe or agent-device's own advice lift the rules.
 
