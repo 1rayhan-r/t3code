@@ -231,9 +231,10 @@ export function FileSelectionToolbar({
   };
 
   const handleQuote = () => {
-    const range = selection.range;
+    // A keystroke can change the selection before the pending refresh replaces this snapshot.
+    const range = resolveSelection()?.range;
     dismiss();
-    onQuote(range);
+    if (range) onQuote(range);
   };
 
   const handleComment = () => {
