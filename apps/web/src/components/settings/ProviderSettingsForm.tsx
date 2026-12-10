@@ -107,6 +107,7 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["CODEX_HOME path", msg("CODEX_HOME path")],
   ["Shadow home path", msg("Shadow home path")],
   ["Launch arguments", msg("Launch arguments")],
+  ["Compact in the background", msg("Compact in the background")],
   ["CLAUDE_CONFIG_DIR path", msg("CLAUDE_CONFIG_DIR path")],
   ["Auto-compact after", msg("Auto-compact after")],
   ["Compact idle threads", msg("Compact idle threads")],
@@ -138,6 +139,12 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   [
     "Additional CLI arguments passed to codex app-server on session start.",
     msg("Additional CLI arguments passed to codex app-server on session start."),
+  ],
+  [
+    "Beta: Codex prepares the compaction while the turn keeps working, then swaps it in without pausing. Needs Codex's remote compaction, which OpenAI sign-in and API keys have.",
+    msg(
+      "Beta: Codex prepares the compaction while the turn keeps working, then swaps it in without pausing. Needs Codex's remote compaction, which OpenAI sign-in and API keys have.",
+    ),
   ],
   [
     "Path to the Claude binary used by this instance.",

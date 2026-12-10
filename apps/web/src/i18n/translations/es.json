@@ -18156,6 +18156,8 @@
   "1133859d617c8eea": "Ruta de CLAUDE_CONFIG_DIR",
   "edc61db5a86061b3": "Compactar automáticamente tras",
   "7fd508716da071e1": "Compactar hilos inactivos",
+  "914a766c2fee9866": "Compactar en segundo plano",
+  "875789d528be06b4": "Beta: Codex prepara la compactación mientras el turno sigue trabajando y luego la aplica sin pausa. Necesita la compactación remota de Codex, disponible con el inicio de sesión de OpenAI y con claves de API.",
   "5c23fb5b38762b09": "Proyecto de GCP",
   "fddda8ab066bb6b8": "Ubicación de GCP",
   "ec1c7c1a84bb3b28": "Fuente ACP",

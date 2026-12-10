@@ -100,6 +100,7 @@ const makeCodexConfig = (overrides: Partial<CodexSettings>): CodexSettings => ({
   binaryPath: "codex",
   homePath: "",
   shadowHomePath: "",
+  backgroundCompaction: false,
   launchArgs: "",
   customModels: [],
   ...overrides,

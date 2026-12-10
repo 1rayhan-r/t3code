@@ -17943,6 +17943,8 @@
   "1133859d617c8eea": "CLAUDE_CONFIG_DIR path",
   "edc61db5a86061b3": "Auto-compact after",
   "7fd508716da071e1": "Compact idle threads",
+  "914a766c2fee9866": "Compact in the background",
+  "875789d528be06b4": "Beta: Codex prepares the compaction while the turn keeps working, then swaps it in without pausing. Needs Codex's remote compaction, which OpenAI sign-in and API keys have.",
   "5c23fb5b38762b09": "GCP project",
   "fddda8ab066bb6b8": "GCP location",
   "ec1c7c1a84bb3b28": "ACP source",

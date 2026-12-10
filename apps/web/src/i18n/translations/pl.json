@@ -19587,6 +19587,8 @@
   "1133859d617c8eea": "Ścieżka CLAUDE_CONFIG_DIR",
   "edc61db5a86061b3": "Automatyczne kompaktowanie po",
   "7fd508716da071e1": "Kompaktuj bezczynne wątki",
+  "914a766c2fee9866": "Kompaktuj w tle",
+  "875789d528be06b4": "Beta: Codex przygotowuje kompaktowanie, gdy tura dalej pracuje, a potem podmienia je bez pauzy. Wymaga zdalnego kompaktowania Codex, dostępnego przy logowaniu OpenAI i kluczach API.",
   "5c23fb5b38762b09": "Projekt GCP",
   "fddda8ab066bb6b8": "Lokalizacja GCP",
   "ec1c7c1a84bb3b28": "Źródło ACP",

@@ -18060,6 +18060,8 @@
   "1133859d617c8eea": "Sökväg för CLAUDE_CONFIG_DIR",
   "edc61db5a86061b3": "Komprimera automatiskt efter",
   "7fd508716da071e1": "Komprimera inaktiva trådar",
+  "914a766c2fee9866": "Komprimera i bakgrunden",
+  "875789d528be06b4": "Beta: Codex förbereder komprimeringen medan turen fortsätter arbeta och byter sedan in den utan paus. Kräver Codex fjärrkomprimering, som finns med OpenAI-inloggning och API-nycklar.",
   "5c23fb5b38762b09": "GCP-projekt",
   "fddda8ab066bb6b8": "GCP-plats",
   "ec1c7c1a84bb3b28": "ACP-källa",

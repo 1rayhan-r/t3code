@@ -16907,6 +16907,8 @@
   "1133859d617c8eea": "CLAUDE_CONFIG_DIR 路径",
   "edc61db5a86061b3": "自动压缩阈值",
   "7fd508716da071e1": "压缩空闲会话",
+  "914a766c2fee9866": "在后台压缩",
+  "875789d528be06b4": "Beta：Codex 在回合继续工作的同时准备压缩，然后无停顿地换入。需要 Codex 的远程压缩，OpenAI 登录和 API 密钥均支持。",
   "5c23fb5b38762b09": "GCP 项目",
   "fddda8ab066bb6b8": "GCP 位置",
   "ec1c7c1a84bb3b28": "ACP 来源",
