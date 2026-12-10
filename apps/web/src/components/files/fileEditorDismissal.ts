@@ -8,6 +8,21 @@ interface FileEditorDismissalOptions {
   onDismiss: () => void;
 }
 
+export function clearFileEditorNativeSelection(root: HTMLElement | null): void {
+  const selection = root?.ownerDocument.getSelection();
+  if (!root || !selection || selection.rangeCount === 0) return;
+  const shadowRoot = root.querySelector("diffs-container")?.shadowRoot;
+  let node: Node | undefined;
+  try {
+    node = shadowRoot
+      ? selection.getComposedRanges({ shadowRoots: [shadowRoot] })[0]?.startContainer
+      : selection.anchorNode ?? undefined;
+  } catch {
+    node = selection.anchorNode ?? undefined;
+  }
+  if (node && (root.contains(node) || shadowRoot?.contains(node))) selection.removeAllRanges();
+}
+
 function dismissFileEditorInteraction({
   root,
   editor,
@@ -21,6 +36,8 @@ function dismissFileEditorInteraction({
   if (activeElement instanceof HTMLElement) {
     activeElement.blur();
   }
+  // Pierre moves its own caret on Shift+Arrow, so a stale native caret would swallow the next click's selectionchange.
+  clearFileEditorNativeSelection(root);
 }
 
 function isFileEditorFocused(root: HTMLElement): boolean {

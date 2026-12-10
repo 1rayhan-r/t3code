@@ -886,7 +886,10 @@ describe("source file highlight quoting", () => {
     });
     const firstLine = root.querySelector<HTMLElement>('[data-line="1"]')!;
     await userEvent.click(firstLine);
-    await vi.waitFor(() => expect(deepActiveElement()?.matches("[data-content]")).toBe(true));
+    await vi.waitFor(() => {
+      expect(deepActiveElement()?.matches("[data-content]")).toBe(true);
+      expect(root.querySelector("[data-caret]")).not.toBeNull();
+    });
 
     await userEvent.keyboard("{Shift>}{ArrowDown}{ArrowDown}{ArrowRight}{/Shift}");
     const quoteButton = await vi.waitFor(() => {
@@ -920,6 +923,10 @@ describe("source file highlight quoting", () => {
 
     // Highlight again and click Comment -> inline form exposes zero-note Quote action.
     await userEvent.click(firstLine);
+    await vi.waitFor(() => {
+      expect(deepActiveElement()?.matches("[data-content]")).toBe(true);
+      expect(root.querySelector("[data-caret]")).not.toBeNull();
+    });
     await userEvent.keyboard("{Shift>}{ArrowDown}{ArrowRight}{/Shift}");
     const commentButton = await vi.waitFor(() => {
       const button = document.querySelector<HTMLButtonElement>(
@@ -985,7 +992,10 @@ describe("source file highlight quoting", () => {
     });
     const firstLine = root.querySelector<HTMLElement>('[data-line="1"]')!;
     await userEvent.click(firstLine);
-    await vi.waitFor(() => expect(deepActiveElement()?.matches("[data-content]")).toBe(true));
+    await vi.waitFor(() => {
+      expect(deepActiveElement()?.matches("[data-content]")).toBe(true);
+      expect(root.querySelector("[data-caret]")).not.toBeNull();
+    });
 
     await userEvent.keyboard("{Shift>}{ArrowDown}{ArrowRight}{/Shift}");
     await vi.waitFor(() =>
@@ -998,7 +1008,10 @@ describe("source file highlight quoting", () => {
     );
 
     await userEvent.click(firstLine);
-    await vi.waitFor(() => expect(deepActiveElement()?.matches("[data-content]")).toBe(true));
+    await vi.waitFor(() => {
+      expect(deepActiveElement()?.matches("[data-content]")).toBe(true);
+      expect(root.querySelector("[data-caret]")).not.toBeNull();
+    });
     await userEvent.keyboard("{Shift>}{ArrowDown}{ArrowRight}{/Shift}");
     await vi.waitFor(() =>
       expect(document.querySelector("[data-file-selection-toolbar]")).not.toBeNull(),
