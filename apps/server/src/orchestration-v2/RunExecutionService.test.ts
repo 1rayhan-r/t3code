@@ -3082,9 +3082,15 @@ it.effect.each(["completed"] as const)(
 // Background commands keep the consumer alive for the whole session; only the agent's own
 // turn and the children it drives should hold the browser tab focused.
 it.effect.each([
-  { name: "ends once the root turn finishes beside background work", openSubagent: false },
-  { name: "stays while a run-owned subagent continues", openSubagent: true },
-])("preview activity $name", ({ openSubagent }) =>
+  {
+    name: "ends once the root turn finishes beside background work",
+    openSubagent: false,
+    ingestionHold: false,
+  },
+  { name: "stays while a run-owned subagent continues", openSubagent: true, ingestionHold: false },
+  // Only the hold keeps this consumer reading.
+  { name: "ends beside an ingestion-only hold", openSubagent: false, ingestionHold: true },
+])("preview activity $name", ({ openSubagent, ingestionHold }) =>
   Effect.gen(function* () {
     const key = `preview-activity:background:${openSubagent}`;
     const consumerWaiting = yield* Deferred.make<void>();
@@ -3093,10 +3099,21 @@ it.effect.each([
     yield* captureRootRunTermination({
       key,
       shouldFinalizeRun: () => Effect.succeed(true),
-      hasPendingBackgroundWorkForThread: () => Effect.succeed(true),
+      hasPendingBackgroundWorkForThread: () => Effect.succeed(!ingestionHold),
       events: (ids) =>
         Stream.concat(
           Stream.fromIterable([
+            ...(ingestionHold
+              ? [
+                  {
+                    type: "background_work.updated",
+                    driver,
+                    providerTurnId: ids.rootProviderTurnId,
+                    pending: true,
+                    ingestionOnly: true,
+                  } as const,
+                ]
+              : []),
             ...(openSubagent
               ? [
                   {
