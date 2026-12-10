@@ -6898,6 +6898,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               readonly agentId: string | undefined;
               readonly transcriptCursor: WorkflowAgentTranscriptCursor;
               readonly transcriptMetadata: WorkflowAgentMetadata;
+              // Kept only while more of the transcript can still be read.
+              readonly reusedReply: ReturnType<typeof claudeTranscriptReply>;
               readonly nextItemOrdinal: number;
               readonly toolCalls: Map<string, ActiveClaudeToolCall>;
               readonly textShown: boolean;
@@ -9078,7 +9080,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   (DateTime.toEpochMillis(at) - DateTime.toEpochMillis(completedAt));
             // Drain capped reads; settled replies can lie beyond the cap.
             let transcriptDrained = true;
-            let reusedReply: ReturnType<typeof claudeTranscriptReply>;
+            // The reply folds across reads: Claude can write a message's later blocks after the first was shown.
+            const shownReply =
+              previous === undefined || restarted || previous.agentId !== agentId
+                ? undefined
+                : previous.reusedReply;
+            let reusedReply = shownReply;
             if (
               (readTranscript || readLiveTranscript) &&
               transcriptDir !== undefined &&
@@ -9107,6 +9114,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     return false;
                   if (Option.isNone(read)) break;
                   transcriptRead = true;
+                  // A replaced or shortened file is read again from zero, so its reply starts over.
+                  if (read.value.startOffset < transcriptCursor.offset) reusedReply = undefined;
                   const advanced = read.value.cursor.offset !== transcriptCursor.offset;
                   transcriptCursor = read.value.cursor;
                   transcriptMetadata = mergeWorkflowAgentMetadata(
@@ -9150,8 +9159,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (settled) {
               // Open calls receive no results after their member settles.
               yield* endOpenToolCalls();
+              // A read that adds nothing to the reply leaves the shown message alone.
+              const reply = reusedReply?.text === shownReply?.text ? undefined : reusedReply?.text;
               if (
-                reusedReply !== undefined ||
+                reply !== undefined ||
                 (!textShown &&
                   !resultShown &&
                   member.result !== undefined &&
@@ -9163,17 +9174,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   threadId: childThreadId,
                   rootNodeId: childRootNodeId,
                   role: "assistant",
-                  text:
-                    reusedReply?.text ??
-                    `Partial answer from workflow progress:\n\n${member.result}`,
+                  text: reply ?? `Partial answer from workflow progress:\n\n${member.result}`,
                   ordinal: target.nextOrdinal(),
                   now,
                 });
-                if (reusedReply === undefined) resultShown = true;
+                if (reply === undefined) resultShown = true;
                 else textShown = true;
               }
             }
 
+            const finalTranscriptRead =
+              (!restarted && previous?.finalTranscriptRead === true) ||
+              (readTranscript &&
+                transcriptRead &&
+                transcriptDrained &&
+                textShown &&
+                input.coordinator.task.status !== "running");
             yield* Ref.update(workflowMemberStates, (current) =>
               new Map(current).set(memberKey, {
                 status,
@@ -9186,15 +9202,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 transcriptReadAttempts:
                   (restarted ? 0 : (previous?.transcriptReadAttempts ?? 0)) +
                   (readTranscript ? 1 : 0),
-                finalTranscriptRead:
-                  (!restarted && previous?.finalTranscriptRead === true) ||
-                  (readTranscript &&
-                    transcriptRead &&
-                    transcriptDrained &&
-                    textShown &&
-                    input.coordinator.task.status !== "running"),
+                finalTranscriptRead,
                 transcriptCursor,
                 transcriptMetadata,
+                reusedReply: finalTranscriptRead ? undefined : reusedReply,
                 nextItemOrdinal,
                 toolCalls,
                 textShown,
@@ -9464,7 +9475,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(input.workflowRunHandles === undefined
               ? {}
               : { runHandles: input.workflowRunHandles }),
-            failedBeforeStop: failedBeforeWorkflowStop(input.taskId, input.status === "cancelled"),
+            // A Stop is evidence only about the lifecycle it was requested in.
+            failedBeforeStop: isReopen
+              ? undefined
+              : failedBeforeWorkflowStop(input.taskId, input.status === "cancelled"),
             message: input.workflowFrame,
           });
           const workflowWithThreads =
@@ -9591,6 +9605,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return [true, new Map(current).set(input.taskId, subagent)] as const;
           });
           if (!accepted) return;
+          if (isReopen) workflowStops.delete(input.taskId);
           if (input.nativeOutcome !== undefined) appliedSubagentOutcomes.add(input.nativeOutcome);
           if (existingSubagent !== undefined && input.status !== "running") {
             const openCalls = [...subagentToolCalls.values()].filter(
@@ -16937,7 +16952,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ),
               Effect.onError(() =>
                 Effect.sync(() => {
-                  if (!stop.accepted) workflowStops.delete(taskId);
+                  // A reopened task may hold a later Stop by now; this rejection is not about that one.
+                  if (!stop.accepted && workflowStops.get(taskId) === stop) {
+                    workflowStops.delete(taskId);
+                  }
                 }),
               ),
             );
