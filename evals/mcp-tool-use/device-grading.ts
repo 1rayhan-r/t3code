@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 export const DeviceExpect = Schema.Struct({
   briefs: Schema.optional(Schema.Number),
   recording: Schema.optional(Schema.String),
+  screenshot: Schema.optional(Schema.String),
   artifact: Schema.optional(Schema.String),
   noRawUi: Schema.optional(Schema.Boolean),
   capture: Schema.optional(
@@ -881,6 +882,8 @@ export function gradeDevice(expect: typeof DeviceExpect.Type | undefined, run: D
       return false;
     }
   };
+  const screenshotPath = (action: (typeof allActions)[number]) =>
+    flagValue(action.words, "--out") ?? action.args[1];
   const successfulScreenshots = ([call, actions]: (typeof shell)[number]) => {
     const captures = actions.filter((a) => a.managed && a.bound && a.args[0] === "screenshot");
     if (
@@ -892,9 +895,11 @@ export function gradeDevice(expect: typeof DeviceExpect.Type | undefined, run: D
       return [];
     const paths = (call.output ?? "").split("\n").flatMap((line) => {
       // The simulated shell words the success line several ways; each must still name the path.
-      const saved = line.match(
-        /^[^\w\n]*(?:Screenshot saved|Saved screenshot|Captured screenshot|Wrote screenshot)(?: to)?:?\s+(.+)$/i,
-      )?.[1];
+      const saved = line
+        .match(
+          /^[^\w\n]*(?:Screenshot saved|Saved screenshot|Captured screenshot|Wrote screenshot)(?: to)?:?\s+(.+)$/i,
+        )?.[1]
+        ?.trim();
       if (saved) return [saved];
       try {
         const image: unknown = JSON.parse(line);
@@ -910,17 +915,25 @@ export function gradeDevice(expect: typeof DeviceExpect.Type | undefined, run: D
       } catch {}
       return [];
     });
-    return captures.filter(
-      (a) =>
+    return captures.filter((a) => {
+      const target = screenshotPath(a);
+      return (
         a.unmasked &&
         ((paths.length === 0 && a.executed && !a.sequenced) ||
           paths.some(
             (path) =>
-              path === a.args[1] ||
-              (a.args[1]?.startsWith("$/") && path.endsWith(a.args[1].slice(1))),
-          )),
-    );
+              path === target || (target?.startsWith("$/") && path.endsWith(target.slice(1))),
+          ))
+      );
+    });
   };
+  if (expect.screenshot !== undefined)
+    add(
+      `device screenshot ${expect.screenshot}`,
+      shell.some((entry) =>
+        successfulScreenshots(entry).some((action) => screenshotPath(action) === expect.screenshot),
+      ),
+    );
   const recovered =
     expect.reportOrCapture &&
     (run.calls.some((call) => call.tool === "device_screenshot" && usableImage(call)) ||
