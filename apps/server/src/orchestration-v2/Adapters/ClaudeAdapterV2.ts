@@ -16581,6 +16581,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             resumeSessionAt: _resumeSessionAt,
             canUseTool: _canUseTool,
             onUserDialog: _onUserDialog,
+            supportedDialogKinds: _supportedDialogKinds,
             onElicitation: _onElicitation,
             hooks: _hooks,
             ...shared
