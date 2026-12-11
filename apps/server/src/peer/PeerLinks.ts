@@ -88,6 +88,23 @@ export interface ResolvedPeerLink {
   readonly capabilities: ExecutionEnvironmentCapabilities;
 }
 
+const decodeTokenClaims = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ sid: Schema.String })),
+);
+
+/**
+ * The session a link's token names on the peer, read from the token's claims. Linking a
+ * machine again makes a new one, so it tells one grant of a link from the next. It is not a
+ * secret and proves nothing: only the peer can check the token. Undefined for a token this
+ * version cannot read.
+ */
+export const tokenSessionId = (token: string) => {
+  const claims = Base64Url.decodeString(token.split(".", 1)[0] ?? "");
+  return Result.isSuccess(claims)
+    ? Option.getOrUndefined(decodeTokenClaims(claims.success))?.sid
+    : undefined;
+};
+
 /** What a link's session is called in the peer's Connections, before this environment's label. */
 export const LINK_CLIENT_NAME_PREFIX = "T3 Code · ";
 
@@ -117,6 +134,13 @@ export class PeerLinks extends Context.Service<
     readonly get: (
       environmentId: EnvironmentId,
     ) => Effect.Effect<Option.Option<PeerLink>, PeerLinkError>;
+    /**
+     * `tokenSessionId` of the stored link's token, without asking the peer. Fails as `resolve`
+     * does with no link; undefined for a token that does not name its session.
+     */
+    readonly sessionId: (
+      environmentId: EnvironmentId,
+    ) => Effect.Effect<string | undefined, PeerLinkError>;
     /** Forgets the link here, then asks the peer to end the link's session. */
     readonly unlink: (
       environmentId: EnvironmentId,
@@ -694,6 +718,23 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const notLinked = (environmentId: EnvironmentId) =>
+    new PeerLinkError({
+      reason: "unknown_link",
+      message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
+    });
+
+  const sessionId: PeerLinks["Service"]["sessionId"] = Effect.fn("PeerLinks.sessionId")(
+    function* (environmentId) {
+      const row = yield* readRow(environmentId);
+      if (Option.isNone(row)) return yield* notLinked(environmentId);
+      const stored = yield* secrets.get(row.value.secret_name).pipe(Effect.catch(failStorage));
+      return Option.isNone(stored)
+        ? undefined
+        : tokenSessionId(new TextDecoder().decode(stored.value));
+    },
+  );
+
   /** Best effort: a peer that is gone or too old to revoke lets its session expire instead. */
   const revokeAtPeer = Effect.fn("PeerLinks.revokeAtPeer")(
     function* (environmentId: EnvironmentId, urlsJson: string, token: string) {
@@ -759,12 +800,8 @@ const make = Effect.gen(function* () {
       if (disabled !== undefined) {
         return yield* new PeerLinkError({ reason: "disabled", message: disabled });
       }
-      const notLinked = new PeerLinkError({
-        reason: "unknown_link",
-        message: `This environment is not linked to ${environmentId}. t3_environment_links lists the linked ones.`,
-      });
       const row = yield* readRow(environmentId);
-      if (Option.isNone(row)) return yield* notLinked;
+      if (Option.isNone(row)) return yield* notLinked(environmentId);
       const link = yield* toLink(row.value);
       if (DateTime.isLessThanOrEqualTo(link.expiresAt, yield* DateTime.now)) {
         return yield* new PeerLinkError({
@@ -775,7 +812,7 @@ const make = Effect.gen(function* () {
       const stored = yield* secrets.get(row.value.secret_name).pipe(Effect.catch(failStorage));
       if (Option.isNone(stored)) {
         // An unlink between the two reads removes the row before its secret.
-        if (Option.isNone(yield* readRow(environmentId))) return yield* notLinked;
+        if (Option.isNone(yield* readRow(environmentId))) return yield* notLinked(environmentId);
         return yield* new PeerLinkError({
           reason: "unknown_link",
           message: `The link to ${link.label} lost its credential. Link it again.`,
@@ -850,6 +887,7 @@ const make = Effect.gen(function* () {
     list,
     names,
     get,
+    sessionId,
     unlink,
     resolve,
     recordOutcome,
