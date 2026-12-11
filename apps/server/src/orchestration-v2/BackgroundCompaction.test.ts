@@ -127,6 +127,9 @@ describe("shouldPrepareBackgroundCompaction", () => {
     const { autoCompactThreshold: _threshold, ...unknownPoint } = usage(190_000, 0);
     expect(shouldPrepareBackgroundCompaction(unknownPoint)).toBe(false);
     expect(shouldPrepareBackgroundCompaction(undefined)).toBe(false);
+    // With no window configured, the point the live session reports.
+    expect(shouldPrepareBackgroundCompaction(unknownPoint, 367_000)).toBe(false);
+    expect(shouldPrepareBackgroundCompaction(unknownPoint, 167_000)).toBe(true);
   });
 });
 
@@ -245,6 +248,23 @@ describe("backgroundCompactionApplyReason", () => {
     const due = [usage(50_000, 1), usage(60_000, 2)];
     expect(
       backgroundCompactionApplyReason({ compaction, compactionCommand: false, usageByRun: due }),
+    ).toBe("compaction_due");
+    // The same numbers with the point known only from the session.
+    const withoutPoint = due.map(({ autoCompactThreshold: _point, ...rest }) => rest);
+    expect(
+      backgroundCompactionApplyReason({
+        compaction,
+        compactionCommand: false,
+        usageByRun: withoutPoint,
+      }),
+    ).toBeNull();
+    expect(
+      backgroundCompactionApplyReason({
+        compaction,
+        compactionCommand: false,
+        usageByRun: withoutPoint,
+        sessionThreshold: 67_000,
+      }),
     ).toBe("compaction_due");
     // One run gives no growth to judge by.
     expect(

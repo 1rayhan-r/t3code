@@ -916,7 +916,7 @@ export const ClaudeSettings = makeProviderSettingsSchema(
       Schema.annotateKey({
         title: "Compact in the background",
         description:
-          "Beta: Claude compacts a copy of the session while the turn keeps working, then switches to it between turns, keeping the work done since. Needs Auto-compact after.",
+          "Beta: Claude compacts a copy of the session while the turn keeps working, then switches to it between turns, keeping the work done since.",
         providerSettingsForm: { control: "switch", clearWhenEmpty: "omit" },
       }),
     ),

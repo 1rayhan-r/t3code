@@ -18252,7 +18252,7 @@
   "7fd508716da071e1": "Compacter les fils inactifs",
   "914a766c2fee9866": "Compacter en arrière-plan",
   "875789d528be06b4": "Bêta : Codex prépare le compactage pendant que le tour continue de travailler, puis l’applique sans pause. Nécessite le compactage distant de Codex, disponible avec la connexion OpenAI et les clés API.",
-  "144089cb78c12eef": "Bêta : Claude compacte une copie de la session pendant que le tour continue de travailler, puis bascule dessus entre deux tours en gardant le travail fait depuis. Nécessite « Compactage automatique après ».",
+  "7cc83926e85df52c": "Bêta : Claude compacte une copie de la session pendant que le tour continue de travailler, puis bascule dessus entre deux tours en gardant le travail fait depuis.",
   "5c23fb5b38762b09": "Projet GCP",
   "fddda8ab066bb6b8": "Région GCP",
   "ec1c7c1a84bb3b28": "Source ACP",

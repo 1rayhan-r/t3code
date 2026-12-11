@@ -18196,7 +18196,7 @@
   "7fd508716da071e1": "Compactar threads ociosas",
   "914a766c2fee9866": "Compactar em segundo plano",
   "875789d528be06b4": "Beta: o Codex prepara a compactação enquanto o turno continua trabalhando e depois a aplica sem pausa. Requer a compactação remota do Codex, disponível com o login da OpenAI e com chaves de API.",
-  "144089cb78c12eef": "Beta: o Claude compacta uma cópia da sessão enquanto o turno continua trabalhando e depois passa a usá-la entre turnos, mantendo o trabalho feito desde então. Requer “Compactar automaticamente após”.",
+  "7cc83926e85df52c": "Beta: o Claude compacta uma cópia da sessão enquanto o turno continua trabalhando e depois passa a usá-la entre turnos, mantendo o trabalho feito desde então.",
   "5c23fb5b38762b09": "Projeto do GCP",
   "fddda8ab066bb6b8": "Local do GCP",
   "ec1c7c1a84bb3b28": "Origem do ACP",

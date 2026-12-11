@@ -147,9 +147,9 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
     ),
   ],
   [
-    "Beta: Claude compacts a copy of the session while the turn keeps working, then switches to it between turns, keeping the work done since. Needs Auto-compact after.",
+    "Beta: Claude compacts a copy of the session while the turn keeps working, then switches to it between turns, keeping the work done since.",
     msg(
-      "Beta: Claude compacts a copy of the session while the turn keeps working, then switches to it between turns, keeping the work done since. Needs Auto-compact after.",
+      "Beta: Claude compacts a copy of the session while the turn keeps working, then switches to it between turns, keeping the work done since.",
     ),
   ],
   [

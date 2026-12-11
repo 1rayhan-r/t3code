@@ -3181,7 +3181,20 @@ describe("ClaudeAdapterV2 background compaction", () => {
         const compactionQuery = openedQueries[1];
         assert.equal(compactionQuery?.options.resume, prepared.nativeThreadId);
         assert.equal(compactionQuery?.options.model, openedQueries[0]?.options.model);
-        assert.isUndefined(compactionQuery?.options.canUseTool);
+        // The copy runs no tools or dialogs, and the SDK rejects dialog kinds without a handler.
+        assert.isFunction(openedQueries[0]?.options.onUserDialog);
+        assert.isDefined(openedQueries[0]?.options.supportedDialogKinds);
+        for (const key of [
+          "sessionId",
+          "resumeSessionAt",
+          "canUseTool",
+          "onUserDialog",
+          "supportedDialogKinds",
+          "onElicitation",
+          "hooks",
+        ]) {
+          assert.notProperty(compactionQuery?.options ?? {}, key);
+        }
         assert.deepEqual(
           compactionPrompts.map((message) => message.message.content),
           ["/compact"],

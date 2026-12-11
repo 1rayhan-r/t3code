@@ -1,11 +1,13 @@
 import type {
   OrchestrationV2DomainEvent,
+  ProviderSessionId,
   ProviderThreadId,
   RunAttemptId,
   RunId,
   ThreadId,
 } from "@t3tools/contracts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -138,6 +140,7 @@ export const make = Effect.gen(function* () {
       readonly providerThreadId: ProviderThreadId;
       readonly usedTokens: number;
       readonly unsupported: Set<ProviderThreadId>;
+      readonly failed: Map<ProviderThreadId, RunAttemptId>;
     }) {
       const runId =
         input.runId ??
@@ -204,11 +207,19 @@ export const make = Effect.gen(function* () {
                   .dropWhere((candidate) => candidate === source)
                   .pipe(
                     Effect.andThen(
-                      Effect.logWarning("background compaction failed", {
-                        threadId: input.threadId,
-                        providerThreadId: providerThread.id,
-                        cause: exit.cause,
-                      }),
+                      Cause.hasInterruptsOnly(exit.cause)
+                        ? Effect.void
+                        : Effect.sync(() => {
+                            input.failed.set(providerThread.id, input.runAttemptId);
+                          }).pipe(
+                            Effect.andThen(
+                              Effect.logWarning("background compaction failed", {
+                                threadId: input.threadId,
+                                providerThreadId: providerThread.id,
+                                cause: Cause.pretty(exit.cause),
+                              }),
+                            ),
+                          ),
                     ),
                   ),
           ),
@@ -222,6 +233,39 @@ export const make = Effect.gen(function* () {
     const preparing = yield* FiberMap.make<ProviderThreadId>();
     // Provider threads whose session cannot prepare one; a session change may add the ability.
     const unsupported = new Set<ProviderThreadId>();
+    // A failed prepare is not retried until the provider thread starts another run.
+    const failed = new Map<ProviderThreadId, RunAttemptId>();
+    // Where to ask for the compaction point when token usage leaves it out.
+    const sessions = new Map<
+      ProviderThreadId,
+      { readonly providerSessionId: ProviderSessionId; readonly nativeThreadId: string }
+    >();
+    const sessionThreshold = Effect.fnUntraced(function* (
+      threadId: ThreadId,
+      providerThreadId: ProviderThreadId,
+    ) {
+      let target = sessions.get(providerThreadId);
+      if (target === undefined) {
+        const { providerThreads } = yield* projections.getThreadRecords(
+          threadId,
+          ["providerThreads"],
+          { providerThreadIds: [providerThreadId] },
+        );
+        const providerThread = providerThreads.find(
+          (candidate) => candidate.id === providerThreadId,
+        );
+        const nativeThreadId = providerThread?.nativeThreadRef?.nativeId;
+        if (providerThread?.providerSessionId == null || nativeThreadId == null) return undefined;
+        target = { providerSessionId: providerThread.providerSessionId, nativeThreadId };
+        sessions.set(providerThreadId, target);
+      }
+      const session = yield* providerSessions.get(target.providerSessionId);
+      if (Option.isNone(session) || session.value.prepareCompaction === undefined) {
+        unsupported.add(providerThreadId);
+        return undefined;
+      }
+      return yield* session.value.compactionThreshold?.(target.nativeThreadId) ?? Effect.undefined;
+    });
     const onEvent = Effect.fnUntraced(function* (event: OrchestrationV2DomainEvent) {
       const dropped = yield* compactions.dropWhere((source) =>
         invalidatesBackgroundCompaction(source, event),
@@ -242,17 +286,36 @@ export const make = Effect.gen(function* () {
         event.type === "provider-session.detached"
       ) {
         unsupported.clear();
+        sessions.clear();
+        return;
+      }
+      if (event.type === "provider-thread.updated") {
+        sessions.delete(event.payload.id);
         return;
       }
       if (
         event.type !== "provider-turn.updated" ||
         event.payload.runAttemptId === null ||
         event.payload.status !== "running" ||
-        !shouldPrepareBackgroundCompaction(event.payload.tokenUsage) ||
+        event.payload.tokenUsage === undefined ||
         unsupported.has(event.payload.providerThreadId) ||
+        failed.get(event.payload.providerThreadId) === event.payload.runAttemptId ||
         (yield* compactions.has(event.payload.providerThreadId))
       )
         return;
+      const usage = event.payload.tokenUsage;
+      if (
+        !shouldPrepareBackgroundCompaction(
+          usage,
+          usage.autoCompactThreshold === undefined
+            ? yield* sessionThreshold(event.threadId, event.payload.providerThreadId).pipe(
+                Effect.orElseSucceed(() => undefined),
+              )
+            : undefined,
+        )
+      )
+        return;
+      failed.delete(event.payload.providerThreadId);
       yield* FiberMap.run(
         preparing,
         event.payload.providerThreadId,
@@ -261,8 +324,9 @@ export const make = Effect.gen(function* () {
           runId: event.runId,
           runAttemptId: event.payload.runAttemptId,
           providerThreadId: event.payload.providerThreadId,
-          usedTokens: event.payload.tokenUsage?.usedTokens ?? 0,
+          usedTokens: usage.usedTokens,
           unsupported,
+          failed,
         }),
         { onlyIfMissing: true },
       );

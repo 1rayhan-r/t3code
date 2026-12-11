@@ -33,13 +33,19 @@ export interface PreparedBackgroundCompaction extends BackgroundCompactionSource
   readonly prepared: ProviderAdapter.ProviderAdapterV2PreparedCompaction;
 }
 
-/** The session is close enough to the harness's own compaction point to prepare one beside it. */
+/**
+ * The session is close enough to the harness's own compaction point to prepare one beside it.
+ * `sessionThreshold` is the point the session reports when its token usage does not.
+ */
 export function shouldPrepareBackgroundCompaction(
   usage: OrchestrationV2ProviderTurnTokenUsage | undefined,
+  sessionThreshold?: number,
 ): boolean {
+  const threshold = usage?.autoCompactThreshold ?? sessionThreshold;
   return (
-    usage?.autoCompactThreshold !== undefined &&
-    usage.usedTokens >= BACKGROUND_COMPACTION_START_RATIO * usage.autoCompactThreshold
+    usage !== undefined &&
+    threshold !== undefined &&
+    usage.usedTokens >= BACKGROUND_COMPACTION_START_RATIO * threshold
   );
 }
 
@@ -140,9 +146,10 @@ export function backgroundCompactionApplyReason(input: {
   readonly compaction: PreparedBackgroundCompaction;
   readonly compactionCommand: boolean;
   readonly usageByRun: ReadonlyArray<OrchestrationV2ProviderTurnTokenUsage>;
+  readonly sessionThreshold?: number | undefined;
 }): "compaction_command" | "compaction_due" | null {
   const latest = input.usageByRun.at(-1);
-  const threshold = latest?.autoCompactThreshold;
+  const threshold = latest?.autoCompactThreshold ?? input.sessionThreshold;
   const afterTokenCount = input.compaction.prepared.afterTokenCount;
   if (latest !== undefined && threshold !== undefined && afterTokenCount !== undefined) {
     const tailTokens = Math.max(0, latest.usedTokens - input.compaction.usedTokensAtCut);

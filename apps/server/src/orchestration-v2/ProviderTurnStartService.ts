@@ -716,6 +716,7 @@ export const layer: Layer.Layer<
         ProviderAdapter.ProviderAdapterV2SessionRuntime["applyPreparedCompaction"]
       >;
       readonly discard: ProviderAdapter.ProviderAdapterV2SessionRuntime["discardPreparedCompaction"];
+      readonly sessionThreshold: number | undefined;
       readonly compactionCommand: boolean;
       readonly run: OrchestrationV2Run;
       readonly rootNode: OrchestrationV2ExecutionNode;
@@ -740,6 +741,7 @@ export const layer: Layer.Layer<
             compaction,
             compactionCommand: input.compactionCommand,
             usageByRun: providerThreadUsageByRun(input.projection, providerThread.id, run.ordinal),
+            sessionThreshold: input.sessionThreshold,
           })
         : null;
       // Kept for a later turn only while it still fits the session and nothing asked to compact.
@@ -1637,6 +1639,10 @@ export const layer: Layer.Layer<
           compaction: preparedCompaction,
           applyPreparedCompaction: session.applyPreparedCompaction!,
           discard: session.discardPreparedCompaction,
+          sessionThreshold: yield* (
+            session.compactionThreshold?.(preparedCompaction.sourceNativeThreadId) ??
+            Effect.undefined
+          ),
           compactionCommand: isCompactionCommandMessage(providerMessage),
           run,
           rootNode,
