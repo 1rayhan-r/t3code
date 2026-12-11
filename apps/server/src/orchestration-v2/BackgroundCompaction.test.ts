@@ -45,6 +45,7 @@ const source: BackgroundCompactionSource = {
   providerInstanceId: instanceId,
   sourceNativeThreadId: "native-source",
   modelSelection,
+  headUnsetAtCut: true,
   usedTokensAtCut: 45_000,
 };
 const compaction: PreparedBackgroundCompaction = {

@@ -162,8 +162,7 @@ export const make = Effect.gen(function* () {
       if (
         providerThread === undefined ||
         providerThread.providerSessionId === null ||
-        sourceNativeThreadId == null ||
-        providerThread.nativeConversationHeadRef !== null
+        sourceNativeThreadId == null
       )
         return;
       const session = yield* providerSessions.get(providerThread.providerSessionId);
@@ -181,6 +180,7 @@ export const make = Effect.gen(function* () {
         providerInstanceId: run.providerInstanceId,
         sourceNativeThreadId,
         modelSelection: run.modelSelection,
+        headUnsetAtCut: providerThread.nativeConversationHeadRef === null,
         usedTokensAtCut: input.usedTokens,
       };
       if (!(yield* compactions.begin(source))) return;

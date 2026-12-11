@@ -25,6 +25,8 @@ export interface BackgroundCompactionSource {
   readonly providerInstanceId: ProviderInstanceId;
   readonly sourceNativeThreadId: string;
   readonly modelSelection: ModelSelection;
+  /** False for a harness that records a head after every turn, where a head is not a rewind. */
+  readonly headUnsetAtCut: boolean;
   /** The session's context size when the copy was cut. */
   readonly usedTokensAtCut: number;
 }
@@ -59,7 +61,7 @@ export function invalidatesBackgroundCompaction(
       return (
         event.payload.id === source.providerThreadId &&
         (event.payload.nativeThreadRef?.nativeId !== source.sourceNativeThreadId ||
-          event.payload.nativeConversationHeadRef !== null)
+          (source.headUnsetAtCut && event.payload.nativeConversationHeadRef !== null))
       );
     case "turn-item.updated":
       return (
@@ -97,7 +99,7 @@ export function backgroundCompactionMatches(
   return (
     current.providerThread.id === source.providerThreadId &&
     current.providerThread.nativeThreadRef?.nativeId === source.sourceNativeThreadId &&
-    current.providerThread.nativeConversationHeadRef === null &&
+    (!source.headUnsetAtCut || current.providerThread.nativeConversationHeadRef === null) &&
     current.run.providerInstanceId === source.providerInstanceId &&
     modelSelectionsEqual(current.run.modelSelection, source.modelSelection)
   );
